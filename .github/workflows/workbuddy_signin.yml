@@ -1,0 +1,55 @@
+name: WorkBuddy 每日自动签到
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+jobs:
+  signin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Restore cookies
+        uses: actions/cache@v4
+        with:
+          path: workbuddy_cookies.json
+          key: workbuddy-cookies-${{ github.repository }}
+          restore-keys: workbuddy-cookies-
+
+      - name: Run signin
+        env:
+          HEADLESS: 'true'
+        run: python workbuddy_signin.py
+
+      - name: Save cookies
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: workbuddy_cookies.json
+          key: workbuddy-cookies-${{ github.repository }}-${{ github.run_id }}
+
+      - name: Upload debug screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-screenshots
+          path: |
+            workbuddy_debug.png
+            workbuddy_error.png
+          retention-days: 7
