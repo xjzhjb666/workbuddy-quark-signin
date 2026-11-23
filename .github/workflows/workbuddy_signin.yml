@@ -6,6 +6,13 @@ on:
     - cron: '10 0 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  # 消除 "Node.js 20 已被弃用" 警告
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
 jobs:
   checkin:
     runs-on: ubuntu-latest
@@ -21,10 +28,41 @@ jobs:
           python-version: '3.11'
 
       - name: Run WorkBuddy checkin
+        id: signin
         env:
           WORKBUDDY_TOKEN: ${{ secrets.WORKBUDDY_TOKEN }}
-        run: python workbuddy_points.py --mode all
+        run: |
+          set +e
+          PYTHONIOENCODING=utf-8 python workbuddy_points.py --mode all > result.json 2>&1
+          CODE=$?
+          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+          set -e
+          cat result.json
+          # 无论签到结果如何，不要中断后续汇总步骤
+          exit 0
 
-      - name: Show summary
+      - name: Write job summary
         if: always()
-        run: echo "任务结束，退出码见上一步"
+        run: |
+          CODE="${{ steps.signin.outputs.exit_code }}"
+          {
+            echo "## WorkBuddy 签到结果"
+            echo ""
+            if [ "$CODE" = "0" ]; then
+              echo "> 脚本正常退出，详情见下方 JSON"
+            else
+              echo "> ⚠️ 脚本退出码为 \`${CODE}\`，请查看下方 JSON 的 \`status\` / \`reason\` 字段"
+            fi
+            echo ""
+            echo '```json'
+            python -c "import json,sys;print(json.dumps(json.load(open('result.json')),ensure_ascii=False,indent=2))" 2>/dev/null || cat result.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: signin-result
+          path: result.json
+          retention-days: 30
