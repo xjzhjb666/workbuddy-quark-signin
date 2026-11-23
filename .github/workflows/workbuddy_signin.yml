@@ -1,14 +1,15 @@
-name: WorkBuddy 每日自动签到
+name: WorkBuddy 每日自动签到领积分
 
 on:
   schedule:
-    - cron: '0 0 * * *'
+    # UTC 00:10 = 北京时间 08:10（避开整点的 Actions 拥堵高峰）
+    - cron: '10 0 * * *'
   workflow_dispatch:
 
 jobs:
-  signin:
+  checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
 
     steps:
       - name: Checkout
@@ -19,37 +20,11 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
-        run: |
-          pip install playwright
-          playwright install chromium
-          playwright install-deps chromium
-
-      - name: Restore cookies
-        uses: actions/cache@v4
-        with:
-          path: workbuddy_cookies.json
-          key: workbuddy-cookies-${{ github.repository }}
-          restore-keys: workbuddy-cookies-
-
-      - name: Run signin
+      - name: Run WorkBuddy checkin
         env:
-          HEADLESS: 'true'
-        run: python workbuddy_signin.py
+          WORKBUDDY_TOKEN: ${{ secrets.WORKBUDDY_TOKEN }}
+        run: python workbuddy_points.py --mode all
 
-      - name: Save cookies
+      - name: Show summary
         if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: workbuddy_cookies.json
-          key: workbuddy-cookies-${{ github.repository }}-${{ github.run_id }}
-
-      - name: Upload debug screenshots
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: debug-screenshots
-          path: |
-            workbuddy_debug.png
-            workbuddy_error.png
-          retention-days: 7
+        run: echo "任务结束，退出码见上一步"
