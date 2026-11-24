@@ -262,7 +262,7 @@ def run_account(token_arg, uid_arg, domain_arg, location_id, mode, show_token):
             res.update(status="error", reason="token_expired",
                        hint="accessToken 已过期。请在已登录的 WorkBuddy 客户端重新获取 token 并更新配置后重跑")
             return res
-        if days_left <= 3:
+        if days_left <= 7:
             res["warning"] = "token 将在 %.1f 天内到期，请尽快更新" % days_left
 
     call = make_client(token, uid, domain, ENDPOINT)
