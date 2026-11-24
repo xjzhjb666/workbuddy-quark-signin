@@ -44,20 +44,61 @@ jobs:
       - name: Write job summary
         if: always()
         run: |
-          CODE="${{ steps.signin.outputs.exit_code }}"
-          {
-            echo "## WorkBuddy 签到结果"
-            echo ""
-            if [ "$CODE" = "0" ]; then
-              echo "> 脚本正常退出，详情见下方 JSON"
-            else
-              echo "> ⚠️ 脚本退出码为 \`${CODE}\`，请查看下方 JSON 的 \`status\` / \`reason\` 字段"
-            fi
-            echo ""
-            echo '```json'
-            python -c "import json,sys;print(json.dumps(json.load(open('result.json')),ensure_ascii=False,indent=2))" 2>/dev/null || cat result.json
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          try:
+              d = json.load(open('result.json', encoding='utf-8'))
+          except Exception as e:
+              print("## WorkBuddy 签到结果")
+              print()
+              print(f"> 读取结果失败：{e}")
+              sys.exit(0)
+          ck = d.get("checkin") or {}
+          tv = d.get("travel") or {}
+          print("## WorkBuddy 签到结果")
+          print()
+          ck_status = ck.get("status")
+          if ck_status == "success":
+              print("✅ **每日签到：成功**")
+              if ck.get("credit"):
+                  print(f"- 本次获得积分：{ck.get('credit')}")
+              if ck.get("streak_days"):
+                  print(f"- 连续签到：{ck.get('streak_days')} 天")
+              if ck.get("total_credits"):
+                  print(f"- 累计积分：{ck.get('total_credits')}")
+          elif ck_status == "already_signed":
+              print("ℹ️ **每日签到：今日已签到**（幂等跳过）")
+              if ck.get("total_credits"):
+                  print(f"- 累计积分：{ck.get('total_credits')}")
+          elif ck_status == "error":
+              print("❌ **每日签到：失败**")
+              http = ck.get("http")
+              if http == 401:
+                  print("> 原因：网关返回 401，`WORKBUDDY_TOKEN` 已失效或被顶下线（类似 COOKIE 过期）。")
+                  print("> 处理：打开 WorkBuddy 客户端重新获取 `accessToken`，进入 GitHub 仓库 **Settings → Secrets and variables → Actions**，编辑 `WORKBUDDY_TOKEN` 并保存，随后手动重跑本工作流。")
+              else:
+                  print(f"> HTTP {http}，详情见下方 JSON。")
+          else:
+              print(f"> 签到状态：{ck_status or '未知'}")
+          print()
+          # 猫猫旅行
+          claim = tv.get("claim")
+          if claim == "success":
+              print("🐾 **派猫猫旅行：领取成功**")
+          elif claim and "failed" in str(claim):
+              print("❌ **派猫猫旅行：失败**")
+              print(f"> 原因：{claim}")
+          elif tv.get("skip"):
+              print(f"ℹ️ **派猫猫旅行：{tv.get('skip')}**")
+          elif tv.get("state_before") == "unknown":
+              print("⚠️ **派猫猫旅行：状态查询失败，已尝试兜底领取，请核对**")
+          else:
+              print(f"> 旅行状态：{tv.get('state_before') or '未知'}")
+          print()
+          print('```json')
+          print(json.dumps(d, ensure_ascii=False, indent=2))
+          print('```')
+          PY
 
       - name: Upload result
         if: always()
