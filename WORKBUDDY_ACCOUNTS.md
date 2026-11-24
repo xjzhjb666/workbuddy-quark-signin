@@ -63,4 +63,46 @@
 
 ---
 
+## 微信推送配置（可选）
+
+签到结果除了写入 GitHub Job Summary，还可以推送到微信或企业微信群。二选一即可，都配了会同时推送。
+
+### 方案 1：Server酱（推送到个人微信）
+
+1. 打开 https://sct.ftqq.com/ 登录，获取你的 **SendKey**
+2. GitHub 仓库 **Settings → Secrets and variables → Actions** 新增 Secret：
+   | Secret 名 | 值 |
+   |-----------|-----|
+   | `WECHAT_SENDKEY` | Server酱的 SendKey（如 `SCT12345xxtxxx`） |
+
+### 方案 2：企业微信群机器人（推送到企业微信群）
+
+1. 在企业微信群内添加“群机器人”，复制 Webhook 地址（形如 `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx`）
+2. GitHub 仓库 **Settings → Secrets and variables → Actions** 新增 Secret：
+   | Secret 名 | 值 |
+   |-----------|-----|
+   | `WECHAT_WEBHOOK` | 企业微信群机器人 Webhook 地址 |
+
+### 推送内容示例
+
+```
+WorkBuddy 每日签到 — 2026-11-24 08:10:10
+整体状态：partial
+
+【账号 0】
+✅ 签到成功 +100 积分（累计 400，连续 5 天）
+🐾 派猫旅行：领取成功
+
+【账号 1】
+❌ 签到失败：WORKBUDDY_TOKEN 已失效（401）
+ℹ️ 派猫旅行：traveling
+```
+
+### 注意
+
+- 未配置 `WECHAT_SENDKEY` 和 `WECHAT_WEBHOOK` 时，跳过推送，不影响签到本身。
+- 推送失败（如 SendKey 错误）只在 Job Summary 中打印错误，不会导致工作流失败。
+
+---
+
 更多细节见脚本源码：`workbuddy_points.py`（`--accounts` 参数与 `WORKBUDDY_ACCOUNTS` 环境变量）
