@@ -253,18 +253,31 @@ def do_signin(call, cookie):
                 res["bonus_mb"] = bonus
                 res["message"] = res.get("message", "") + "，额外奖励 %sMB" % bonus
 
-    # 4. 字段探测：签到后再查 growth/info，原样带回关键字段，便于确认是否领到空间
+    # 4. 字段探测：签到后多端点探测，原样带回关键字段，便于确认是否领到空间
+    probe_endpoints = [
+        ("GET", DRIVE_M_INFO_URL, None),
+        ("GET", DRIVE_M_BASE + "/info?pr=ucpro&fr=android&uc_param_str=", None),
+        ("GET", PAN_USER_INFO_URL, None),
+        ("GET", "https://pan.quark.cn/account/info", None),
+        ("GET", "https://drive-pc.quark.cn/1/clouddrive/capacity/growth/info?pr=ucpro&fr=pc&uc_param_str=", None),
+    ]
     probes = []
-    for mth, u, b in [("GET", DRIVE_M_INFO_URL, None), ("GET", PAN_USER_INFO_URL, None)]:
+    for mth, u, b in probe_endpoints:
         pc, pr = call(mth, u, b)
         entry = {"url": u, "http": pc}
         if isinstance(pr, dict):
-            d = pr.get("data", {}) if isinstance(pr.get("data"), dict) else {}
+            # 有些接口 data 在顶层或嵌套
+            d = pr.get("data")
+            if not isinstance(d, dict):
+                # 尝试常见嵌套
+                d = pr.get("response", {}).get("data") if isinstance(pr.get("response"), dict) else {}
+            if not isinstance(d, dict):
+                d = {}
             keys = [
                 "total_capacity", "used_capacity", "total_space", "used_space",
-                "cap_sign", "sign_daily_reward", "sign_reward", "reward",
+                "cap_sign", "cap_composition", "sign_daily_reward", "sign_reward", "reward",
                 "continuous", "sign_cyclic", "progress", "is_sign", "is_sign_today",
-                "vip_type", "member_type",
+                "vip_type", "member_type", "nickname", "nick_name",
             ]
             picked = {k: d.get(k) for k in keys if k in d}
             if isinstance(d.get("cap_sign"), dict):
@@ -274,7 +287,12 @@ def do_signin(call, cookie):
                         picked.setdefault("cap_sign." + k, inner.get(k))
             entry["data_keys"] = list(d.keys())[:60]
             entry["picked"] = picked
+            # 只保留原始 data，避免过大；空也保留
             entry["raw_data"] = d
+            # 如果顶层有 status/code/message 也带上
+            for k in ["status","code","message","msg"]:
+                if k in pr:
+                    entry[k] = pr[k]
         else:
             entry["raw"] = str(pr)[:300]
         probes.append(entry)
