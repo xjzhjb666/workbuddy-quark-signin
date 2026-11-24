@@ -242,15 +242,43 @@ def do_signin(call, cookie):
                    raw=resp)
         return res
 
-    # 3. 领取签到奖励
-    code, resp = call("POST", BONUS_URL, {})
-    res["http_bonus"] = code
-    if code == 200 and isinstance(resp, dict):
-        bonus_data = resp.get("data", {}) or {}
-        bonus = bonus_data.get("reward", 0)
-        if bonus:
-            res["bonus_mb"] = bonus
-            res["message"] += "，额外奖励 %sMB" % bonus
+    # 3. 领取签到奖励（pan bonus 端点）
+    for mth, u, b in [("POST", PAN_BONUS_URL, {})]:
+        code_b, resp_b = call(mth, u, b)
+        res["http_bonus"] = code_b
+        if code_b == 200 and isinstance(resp_b, dict):
+            bdata = resp_b.get("data", {}) or {}
+            bonus = bdata.get("reward", 0) or bdata.get("sign_daily_reward", 0)
+            if bonus:
+                res["bonus_mb"] = bonus
+                res["message"] = res.get("message", "") + "，额外奖励 %sMB" % bonus
+
+    # 4. 字段探测：签到后再查 growth/info，原样带回关键字段，便于确认是否领到空间
+    probes = []
+    for mth, u, b in [("GET", DRIVE_M_INFO_URL, None), ("GET", PAN_USER_INFO_URL, None)]:
+        pc, pr = call(mth, u, b)
+        entry = {"url": u, "http": pc}
+        if isinstance(pr, dict):
+            d = pr.get("data", {}) if isinstance(pr.get("data"), dict) else {}
+            keys = [
+                "total_capacity", "used_capacity", "total_space", "used_space",
+                "cap_sign", "sign_daily_reward", "sign_reward", "reward",
+                "continuous", "sign_cyclic", "progress", "is_sign", "is_sign_today",
+                "vip_type", "member_type",
+            ]
+            picked = {k: d.get(k) for k in keys if k in d}
+            if isinstance(d.get("cap_sign"), dict):
+                inner = d["cap_sign"]
+                for k in ["sign_daily_reward", "reward", "is_sign", "sign_progress", "progress"]:
+                    if k in inner:
+                        picked.setdefault("cap_sign." + k, inner.get(k))
+            entry["data_keys"] = list(d.keys())[:60]
+            entry["picked"] = picked
+            entry["raw_data"] = d
+        else:
+            entry["raw"] = str(pr)[:300]
+        probes.append(entry)
+    res["post_sign_probe"] = probes
 
     return res
 
