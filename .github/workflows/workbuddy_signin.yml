@@ -13,6 +13,29 @@ env:
   # 消除 "Node.js 20 已被弃用" 警告
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
+  # ============================================================
+  # WorkBuddy 多账号配置说明（在 GitHub 仓库 Settings → Secrets and variables → Actions 添加）
+  #
+  # 1. 单账号（原有方式，继续兼容）：
+  #    新增 Secret：WORKBUDDY_TOKEN = "eyJ..."
+  #
+  # 2. 多账号（新增）：
+  #    新增 Secret：WORKBUDDY_ACCOUNTS = JSON 数组字符串，例如：
+  #    [
+  #      {"token": "eyJ...账号1", "uid": "xxx", "domain": "www.workbuddy.cn", "location_id": 1},
+  #      {"token": "eyJ...账号2", "uid": "yyy", "domain": "www.workbuddy.cn", "location_id": 2}
+  #    ]
+  #    - token 必填：accessToken，eyJ 开头的 JWT
+  #    - uid   可选：不填会从 token JWT 的 sub 自动解析
+  #    - domain 可选：不填会从 token 的 iss 自动解析，再兜底 www.workbuddy.cn
+  #    - location_id 可选：派猫地点 ID，默认 1
+  #
+  # 两个 Secret 可以只配一个，也可以都配。若 WORKBUDDY_ACCOUNTS 非空，则优先使用多账号模式；
+  # 若为空，则回退到 WORKBUDDY_TOKEN 单账号模式。
+  # ============================================================
+  WORKBUDDY_TOKEN: ${{ secrets.WORKBUDDY_TOKEN }}
+  WORKBUDDY_ACCOUNTS: ${{ secrets.WORKBUDDY_ACCOUNTS }}
+
 jobs:
   checkin:
     runs-on: ubuntu-latest
@@ -31,6 +54,7 @@ jobs:
         id: signin
         env:
           WORKBUDDY_TOKEN: ${{ secrets.WORKBUDDY_TOKEN }}
+          WORKBUDDY_ACCOUNTS: ${{ secrets.WORKBUDDY_ACCOUNTS }}
         run: |
           set +e
           PYTHONIOENCODING=utf-8 python workbuddy_points.py --mode all > result.json 2>&1
@@ -53,51 +77,167 @@ jobs:
               print()
               print(f"> 读取结果失败：{e}")
               sys.exit(0)
-          ck = d.get("checkin") or {}
-          tv = d.get("travel") or {}
+
+          def acct_status_line(ck, tv):
+              lines = []
+              ck_status = ck.get("status")
+              if ck_status == "success":
+                  lines.append("✅ **每日签到：成功**")
+                  if ck.get("credit"):
+                      lines.append(f"- 本次获得积分：{ck.get('credit')}")
+                  if ck.get("streak_days"):
+                      lines.append(f"- 连续签到：{ck.get('streak_days')} 天")
+                  if ck.get("total_credits"):
+                      lines.append(f"- 累计积分：{ck.get('total_credits')}")
+              elif ck_status == "already_signed":
+                  lines.append("ℹ️ **每日签到：今日已签到**（幂等跳过）")
+                  if ck.get("total_credits"):
+                      lines.append(f"- 累计积分：{ck.get('total_credits')}")
+              elif ck_status == "error":
+                  lines.append("❌ **每日签到：失败**")
+                  http = ck.get("http")
+                  if http == 401:
+                      lines.append("> 原因：网关返回 401，`WORKBUDDY_TOKEN` 已失效或被顶下线（类似 COOKIE 过期）。")
+                      lines.append("> 处理：重新获取 `accessToken`，更新 GitHub Secret `WORKBUDDY_TOKEN` / `WORKBUDDY_ACCOUNTS` 后重跑。")
+                  else:
+                      lines.append(f"> HTTP {http}，详情见下方 JSON。")
+              else:
+                  lines.append(f"> 签到状态：{ck_status or '未知'}")
+              lines.append("")
+              claim = tv.get("claim")
+              if claim == "success":
+                  lines.append("🐾 **派猫猫旅行：领取成功**")
+              elif claim and "failed" in str(claim):
+                  lines.append("❌ **派猫猫旅行：失败**")
+                  lines.append(f"> 原因：{claim}")
+              elif tv.get("skip"):
+                  lines.append(f"ℹ️ **派猫猫旅行：{tv.get('skip')}**")
+              elif tv.get("state_before") == "unknown":
+                  lines.append("⚠️ **派猫猫旅行：状态查询失败，已尝试兜底领取，请核对**")
+              else:
+                  lines.append(f"> 旅行状态：{tv.get('state_before') or '未知'}")
+              return lines
+
           print("## WorkBuddy 签到结果")
           print()
-          ck_status = ck.get("status")
-          if ck_status == "success":
-              print("✅ **每日签到：成功**")
-              if ck.get("credit"):
-                  print(f"- 本次获得积分：{ck.get('credit')}")
-              if ck.get("streak_days"):
-                  print(f"- 连续签到：{ck.get('streak_days')} 天")
-              if ck.get("total_credits"):
-                  print(f"- 累计积分：{ck.get('total_credits')}")
-          elif ck_status == "already_signed":
-              print("ℹ️ **每日签到：今日已签到**（幂等跳过）")
-              if ck.get("total_credits"):
-                  print(f"- 累计积分：{ck.get('total_credits')}")
-          elif ck_status == "error":
-              print("❌ **每日签到：失败**")
-              http = ck.get("http")
-              if http == 401:
-                  print("> 原因：网关返回 401，`WORKBUDDY_TOKEN` 已失效或被顶下线（类似 COOKIE 过期）。")
-                  print("> 处理：打开 WorkBuddy 客户端重新获取 `accessToken`，进入 GitHub 仓库 **Settings → Secrets and variables → Actions**，编辑 `WORKBUDDY_TOKEN` 并保存，随后手动重跑本工作流。")
-              else:
-                  print(f"> HTTP {http}，详情见下方 JSON。")
+          accounts = d.get("accounts") or []
+          if accounts:
+              print(f"共检测到 {d.get('account_count', len(accounts))} 个账号，逐个签到：")
+              print()
+              for acc in accounts:
+                  idx = acc.get("account_index", "?")
+                  token_days = acc.get("token_days_left")
+                  header = f"### 账号 {idx}"
+                  if token_days is not None:
+                      header += f"（token 还剩 {token_days} 天）"
+                  print(header)
+                  print()
+                  for line in acct_status_line(acc.get("checkin") or {}, acc.get("travel") or {}):
+                      print(line)
+                  print()
           else:
-              print(f"> 签到状态：{ck_status or '未知'}")
-          print()
-          # 猫猫旅行
-          claim = tv.get("claim")
-          if claim == "success":
-              print("🐾 **派猫猫旅行：领取成功**")
-          elif claim and "failed" in str(claim):
-              print("❌ **派猫猫旅行：失败**")
-              print(f"> 原因：{claim}")
-          elif tv.get("skip"):
-              print(f"ℹ️ **派猫猫旅行：{tv.get('skip')}**")
-          elif tv.get("state_before") == "unknown":
-              print("⚠️ **派猫猫旅行：状态查询失败，已尝试兜底领取，请核对**")
-          else:
-              print(f"> 旅行状态：{tv.get('state_before') or '未知'}")
+              # 兼容旧版单账号输出
+              ck = d.get("checkin") or {}
+              tv = d.get("travel") or {}
+              for line in acct_status_line(ck, tv):
+                  print(line)
+              print()
+
+          print("整体状态：", d.get("status", "未知"))
           print()
           print('```json')
           print(json.dumps(d, ensure_ascii=False, indent=2))
           print('```')
+          PY
+
+      - name: Push result to WeChat
+        if: always()
+        env:
+          WECHAT_SENDKEY: ${{ secrets.WECHAT_SENDKEY }}
+          WECHAT_WEBHOOK: ${{ secrets.WECHAT_WEBHOOK }}
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os, urllib.parse, urllib.request, urllib.error
+          try:
+              d = json.load(open('result.json', encoding='utf-8'))
+          except Exception:
+              d = {}
+          accounts = d.get("accounts") or []
+
+          def acct_line(acc):
+              ck = acc.get("checkin") or {}
+              tv = acc.get("travel") or {}
+              ck_status = ck.get("status")
+              if ck_status == "success":
+                  return f"✅ 签到成功 +{ck.get('credit','')} 积分（累计 {ck.get('total_credits','')}，连续 {ck.get('streak_days','')} 天）"
+              if ck_status == "already_signed":
+                  return f"ℹ️ 今日已签到（累计 {ck.get('total_credits','')} 积分）"
+              if ck_status == "error":
+                  if ck.get("http") == 401:
+                      return "❌ 签到失败：WORKBUDDY_TOKEN 已失效（401）"
+                  return f"❌ 签到失败：HTTP {ck.get('http','?')}"
+              return f"⚠️ 签到状态：{ck_status or '未知'}"
+
+          def travel_line(acc):
+              tv = acc.get("travel") or {}
+              claim = tv.get("claim")
+              if claim == "success":
+                  return "🐾 派猫旅行：领取成功"
+              if tv.get("skip"):
+                  return f"ℹ️ 派猫旅行：{tv.get('skip')}"
+              if claim:
+                  return f"❌ 派猫旅行：{claim}"
+              if tv.get("state_before") == "unknown":
+                  return "⚠️ 派猫旅行：状态查询失败，已尝试兜底领取"
+              return f"> 旅行状态：{tv.get('state_before') or '未知'}"
+
+          date = d.get("date", "")
+          overall = d.get("status", "未知")
+          lines = [f"WorkBuddy 每日签到 — {date}", f"整体状态：{overall}", ""]
+          if accounts:
+              for acc in accounts:
+                  idx = acc.get("account_index", "?")
+                  lines.append(f"【账号 {idx}】")
+                  lines.append(acct_line(acc))
+                  lines.append(travel_line(acc))
+                  lines.append("")
+          else:
+              # 兼容旧版单账号输出
+              lines.append(acct_line(d))
+              lines.append(travel_line(d))
+
+          msg = "\n".join(lines)
+          print("## 微信推送预览")
+          print("```")
+          print(msg)
+          print("```")
+
+          def http_post(url, data, ct):
+              req = urllib.request.Request(url, data=data, headers={"Content-Type": ct})
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  return resp.getcode(), resp.read().decode("utf-8", "replace")
+
+          sendkey = os.environ.get("WECHAT_SENDKEY", "").strip()
+          if sendkey:
+              try:
+                  url = f"https://sctapi.ftqq.com/{sendkey}.send"
+                  body = urllib.parse.urlencode({"title": "WorkBuddy 每日签到", "desp": msg}).encode()
+                  code, resp = http_post(url, body, "application/x-www-form-urlencoded")
+                  print(f"> Server酱推送状态：{code} {resp[:200]}")
+              except Exception as e:
+                  print(f"> Server酱推送失败：{e}")
+
+          webhook = os.environ.get("WECHAT_WEBHOOK", "").strip()
+          if webhook:
+              try:
+                  payload = json.dumps({"msgtype": "markdown", "markdown": {"content": msg}}).encode()
+                  code, resp = http_post(webhook, payload, "application/json")
+                  print(f"> 企业微信推送状态：{code} {resp[:200]}")
+              except Exception as e:
+                  print(f"> 企业微信推送失败：{e}")
+
+          if not sendkey and not webhook:
+              print("> 未配置 WECHAT_SENDKEY 或 WECHAT_WEBHOOK，跳过推送。")
           PY
 
       - name: Upload result
