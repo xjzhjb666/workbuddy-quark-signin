@@ -78,7 +78,9 @@ jobs:
                   if acc.get("reason") == "no_cookie":
                       lines.append(f"- 原因：{acc.get('hint')}")
                   elif acc.get("reason") == "auth_failed":
-                      lines.append(f"- 原因：{acc.get('hint')}")
+                      lines.append(f"- 原因：Cookie 失效或过期（HTTP {http_sign}）")
+                  elif acc.get("reason") == "sign_not_effective":
+                      lines.append(f"- 原因：签到请求未生效，接口确认今日未签到")
                   else:
                       lines.append(f"- HTTP {http_sign}，原因：{acc.get('hint','未知')}")
               else:
@@ -87,6 +89,22 @@ jobs:
                       lines.append(f"- 原因：{acc.get('reason')}")
                   if acc.get("hint"):
                       lines.append(f"- 说明：{acc.get('hint')}")
+              # 账号信息：昵称/容量/登录状态，无论成功失败都显示
+              info_bits = []
+              if nickname:
+                  info_bits.append(f"昵称 {nickname}")
+              if acc.get("total_space_gb"):
+                  info_bits.append(f"总空间 {acc.get('total_space_gb')}GB")
+              if acc.get("used_space_gb"):
+                  info_bits.append(f"已用 {acc.get('used_space_gb')}GB")
+              if info_bits:
+                  lines.append("- 账号信息：" + "，".join(info_bits))
+              elif acc.get("user_empty_endpoints"):
+                  lines.append("- 账号信息：接口能登录，但未返回昵称/容量字段")
+              if acc.get("sign_endpoint_used"):
+                  lines.append(f"- 签到端点：`{acc.get('sign_endpoint_used')}`")
+              if acc.get("sign_skipped"):
+                  lines.append("- 今日已签（sign_daily=true），跳过重复提交")
               return lines
 
           print("## 夸克网盘签到结果")
