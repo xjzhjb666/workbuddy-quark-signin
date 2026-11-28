@@ -173,20 +173,46 @@ def do_signin(call, cookie):
                    hint="Cookie 无效或已过期（user/info 返回 %s）。请重新登录 pan.quark.cn 抓取完整 Cookie（含 ctoken、__pus、__puus、__uid）。" % res.get("http_user"))
         return res
 
-    # 2. 每日签到（优先 drive-m，回退 pan）
-    sign_endpoints = [
-        ("POST", DRIVE_M_SIGN_URL, {"sign_cyclic": True}),
-        ("POST", PAN_SIGN_URL, {}),
-    ]
+    # 2. 每日签到（先查 growth/info 判断是否已签，未签则 POST sign）
+    #    参照夸克移动端真实协议：body 用字符串 "sign_cyclic":"True"，非布尔 true
+    sign_body = {"sign_cyclic": "True"}
     code, resp = None, None
-    for mth, u, b in sign_endpoints:
-        code, resp = call(mth, u, b)
-        if isinstance(resp, dict) and resp.get("_error") == "html_response":
-            res["sign_html_fallback_from"] = u
-            continue
-        break
+    sign_endpoint_used = None
+
+    # 2.1 先查 info，看是否已签到（drive-m growth/info）
+    ucode, uresp = call("GET", DRIVE_M_INFO_URL, None)
+    if isinstance(uresp, dict):
+        udata = uresp.get("data")
+        if not isinstance(udata, dict):
+            udata = {}
+        cap_sign = udata.get("cap_sign")
+        if isinstance(cap_sign, dict) and cap_sign.get("sign_daily") is True:
+            # 已签过，直接读取奖励信息，不再 POST sign
+            code = ucode
+            resp = uresp
+            res["sign_skipped"] = True
+            res["http_sign"] = code
+            res["sign_raw"] = resp
+            already_reward = cap_sign.get("sign_daily_reward", 0)
+            res["reward_mb"] = round(already_reward / (1024 * 1024), 2) if isinstance(already_reward, (int, float)) else 0
+            res["continuous_days"] = cap_sign.get("sign_cyclic", 0) or cap_sign.get("progress", 0)
+            res["status"] = "ok"
+            res["message"] = "今日已签到（幂等跳过）"
+            res["sign_endpoint_used"] = DRIVE_M_INFO_URL
+    # 2.2 未签到或 info 不可用，则 POST sign
+    if code != 200 or not res.get("sign_skipped"):
+        for mth, u, b in [("POST", DRIVE_M_SIGN_URL, sign_body), ("POST", PAN_SIGN_URL, {})]:
+            scode, sresp = call(mth, u, b)
+            if isinstance(sresp, dict) and sresp.get("_error") == "html_response":
+                res["sign_html_fallback_from"] = u
+                continue
+            code, resp = scode, sresp
+            sign_endpoint_used = u
+            break
     res["http_sign"] = code
     res["sign_raw"] = resp if isinstance(resp, dict) else {"_raw": str(resp)[:500]}
+    if sign_endpoint_used:
+        res["sign_endpoint_used"] = sign_endpoint_used
 
     # 解析签到结果（兼容 drive-m / pan 两种格式）
     if isinstance(resp, dict) and resp.get("_error") == "html_response":
@@ -197,30 +223,50 @@ def do_signin(call, cookie):
         return res
 
     if code == 200 and isinstance(resp, dict):
-        # pan: {"data":{"reward":N,"continuous":N}}  drive-m: {"data":{"sign_daily_reward":N,...}} or {"data":true}
-        data = resp.get("data", {}) if isinstance(resp.get("data"), dict) else {}
-        reward = data.get("reward", 0) or data.get("sign_daily_reward", 0) or data.get("cap_sign", {}).get("sign_daily_reward", 0) if isinstance(data.get("cap_sign"), dict) else (data.get("reward", 0) or data.get("sign_daily_reward", 0))
-        # normalize reward
+        # pan: {"data":{"reward":N,"continuous":N}}
+        # drive-m: {"data":{"cap_sign":{"sign_daily_reward":N(bytes),...},...}} or {"data":true}
+        raw_data = resp.get("data")
+        data = raw_data if isinstance(raw_data, dict) else {}
+        reward = data.get("reward", 0) or data.get("sign_daily_reward", 0)
         if isinstance(data.get("cap_sign"), dict):
             reward = reward or data.get("cap_sign", {}).get("sign_daily_reward", 0)
         continuous = data.get("continuous", 0) or data.get("sign_cyclic", 0) or data.get("progress", 0)
-        res["reward_mb"] = reward
+
+        # drive-m 的 sign_daily_reward 单位是 bytes，换算成 MB
+        if isinstance(data.get("cap_sign"), dict) and data.get("cap_sign", {}).get("sign_daily_reward"):
+            reward = data["cap_sign"]["sign_daily_reward"]
+        if isinstance(reward, (int, float)) and not isinstance(reward, bool):
+            res["reward_mb"] = round(reward / (1024 * 1024), 2)
+        else:
+            res["reward_mb"] = reward
         res["continuous_days"] = continuous
-        sign_ok = resp.get("status") in (200, "ok", "OK") or resp.get("code") in (0, 200) or resp.get("success") is True or data is not None
-        msg = resp.get("message") or resp.get("msg") or ""
-        if any(k in str(msg) for k in ["已签到", "already", "repeat", "REPEAT"]):
+        msg = str(resp.get("message") or resp.get("msg") or "")
+
+        # 明确的已签到/重复
+        if any(k in msg for k in ["已签到", "already", "repeat", "REPEAT"]):
             res["status"] = "ok"
             res["message"] = "今日已签到（幂等跳过）"
-        elif reward:
+        # 明确领到奖励
+        elif res.get("reward_mb"):
             res["status"] = "ok"
-            res["message"] = "签到成功，获得 %sMB 空间，连续签到 %s 天" % (reward, continuous)
-        elif sign_ok and code == 200:
+            res["message"] = "签到成功，获得 %sMB 空间，连续签到 %s 天" % (res["reward_mb"], continuous)
+        # data 有实质内容（有业务字段），视为成功
+        elif isinstance(raw_data, dict) and len(raw_data) > 0:
             res["status"] = "ok"
-            res["message"] = msg or "签到成功（无额外奖励或已签）"
+            res["message"] = msg or "签到接口返回成功（请查看 sign_raw/post_sign_probe 确认奖励字段）"
+        elif raw_data is True:
+            res["status"] = "ok"
+            res["message"] = "签到成功"
+        # 空壳 200：code=0/message空/data={} —— 不能确认真签到了
         else:
-            res["status"] = "error"
-            res["reason"] = "signin_failed"
-            res["hint"] = "HTTP 200 但响应未识别为成功: %s" % str(resp)[:300]
+            res["status"] = "unknown"
+            res["reason"] = "empty_success_response"
+            res["hint"] = (
+                "接口返回 HTTP 200 + code=0，但 data 为空、无奖励字段。"
+                "这通常表示请求命中了接口但参数/端点不匹配当前夸克版本，不能确认已领到空间。"
+                "请在浏览器打开 pan.quark.cn 登录后进入“签到领空间”，F12 Network 抓取实际签到请求"
+                "（URL、Request Headers、Payload、Response），把抓包信息发我对齐端点。"
+            )
             return res
     elif code == 400 or (isinstance(resp, dict) and resp.get("code") in (4001, 44210, -1)):
         msg = resp.get("message") or resp.get("msg") or "" if isinstance(resp, dict) else ""
@@ -250,6 +296,8 @@ def do_signin(call, cookie):
             bdata = resp_b.get("data", {}) or {}
             bonus = bdata.get("reward", 0) or bdata.get("sign_daily_reward", 0)
             if bonus:
+                if isinstance(bonus, (int, float)) and not isinstance(bonus, bool):
+                    bonus = round(bonus / (1024 * 1024), 2)
                 res["bonus_mb"] = bonus
                 res["message"] = res.get("message", "") + "，额外奖励 %sMB" % bonus
 
