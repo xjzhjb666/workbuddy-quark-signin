@@ -3,12 +3,12 @@ name: 夸克签到接口探测
 on:
   workflow_dispatch:
     inputs:
-      mobile:
-        description: "同时用移动端 UA 再跑一轮"
+      do_sign:
+        description: "在命中组合上实际 POST 签到（会真的签到）"
         required: false
-        default: "true"
+        default: "false"
         type: choice
-        options: ["true", "false"]
+        options: ["false", "true"]
 
 permissions:
   contents: read
@@ -16,7 +16,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -36,8 +36,20 @@ jobs:
             exit 1
           fi
           EXTRA=""
-          if [ "${{ inputs.mobile }}" = "true" ]; then EXTRA="--mobile"; fi
-          python quark_probe.py --cookie "$QUARK_COOKIE" $EXTRA | tee probe_output.txt
+          if [ "${{ inputs.do_sign }}" = "true" ]; then EXTRA="--sign"; fi
+          PYTHONIOENCODING=utf-8 python -u quark_probe.py --cookie "$QUARK_COOKIE" $EXTRA 2>&1 | tee probe_output.txt
+
+      - name: Show hit summary
+        if: always()
+        run: |
+          echo "## 探测摘要"
+          echo '```'
+          if [ -f probe_output.txt ]; then
+            grep -E "命中|★★|步骤|结论|找到|所有" probe_output.txt || tail -40 probe_output.txt
+          else
+            echo "probe_output.txt 未生成"
+          fi
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload probe output
         if: always()
