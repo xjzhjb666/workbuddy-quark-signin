@@ -34,12 +34,34 @@ jobs:
           QUARK_ACCOUNTS: ${{ secrets.QUARK_ACCOUNTS }}
         run: |
           set +e
-          PYTHONIOENCODING=utf-8 python quark_signin.py > result.json 2>&1
+          echo "===== 1. 环境自检 ====="
+          echo "工作目录: $(pwd)"
+          ls -l quark_signin.py || echo "::error::quark_signin.py 不存在"
+          if [ -n "$QUARK_COOKIE" ]; then
+            echo "QUARK_COOKIE: 已设置 (长度 ${#QUARK_COOKIE})"
+          else
+            echo "::error::QUARK_COOKIE 为空 —— 请检查 Secret 名称是否完全一致"
+          fi
+          echo "QUARK_UA: ${QUARK_UA:-<未设置，将用默认移动端 UA>}"
+          echo "Python: $(python --version 2>&1)"
+          echo
+          echo "===== 2. 签到输出 ====="
+          PYTHONIOENCODING=utf-8 python -u quark_signin.py --output result.json
           CODE=$?
+          echo
+          echo "===== 3. 退出码: $CODE ====="
           echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
           set -e
-          cat result.json
           exit 0
+
+      - name: Check result file
+        run: |
+          if [ -f result.json ]; then
+            echo "result.json 已生成，大小 $(wc -c < result.json) 字节"
+          else
+            echo "::warning::result.json 未生成"
+            echo '{"status":"error","reason":"no_result_file","accounts":[]}' > result.json
+          fi
 
       - name: Write job summary
         if: always()
@@ -83,6 +105,14 @@ jobs:
                       lines.append(f"- HTTP {http_sign}，原因：{acc.get('hint','未知')}")
               else:
                   lines.append(f"> 状态：{status or '未知'}")
+                  if acc.get("reason"):
+                      lines.append(f"- 原因：{acc.get('reason')}")
+                  if acc.get("hint"):
+                      lines.append(f"- 说明：{acc.get('hint')}")
+              if acc.get("sign_endpoint_used"):
+                  lines.append(f"- 签到端点：`{acc.get('sign_endpoint_used')}`")
+              if acc.get("sign_skipped"):
+                  lines.append("- 今日已签（sign_daily=true），跳过重复提交")
               return lines
 
           print("## 夸克网盘签到结果")
