@@ -142,15 +142,31 @@ def do_signin(call, cookie):
         res.update(status="error", reason="no_cookie", hint="缺少 QUARK_COOKIE")
         return res
 
-    # 1. 查询用户信息（优先 drive-m growth/info，回退 pan user/info）
-    user_endpoints = [("GET", DRIVE_M_INFO_URL, None), ("GET", PAN_USER_INFO_URL, None)]
+    # 1. 查询用户信息（按可靠性排序，逐个尝试直到拿到有效数据）
+    #    growth/info 在部分账号/环境下返回 data:{}，所以要靠后面几个端点兜底拿昵称和容量。
+    user_endpoints = [
+        ("GET", PAN_USER_INFO_URL, None),
+        ("GET", "https://pan.quark.cn/account/info", None),
+        ("GET", "https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&uc_param_str=", None),
+        ("GET", "https://drive-pc.quark.cn/1/clouddrive/config?pr=ucpro&fr=pc&uc_param_str=", None),
+        ("GET", DRIVE_M_INFO_URL, None),
+    ]
     user_ok = False
     for mth, u, b in user_endpoints:
         code, resp = call(mth, u, b)
         res["http_user"] = code
         if code == 200 and isinstance(resp, dict):
             data = resp.get("data", {}) or {}
-            nickname = data.get("nickname", "") or data.get("nick_name", "")
+            # 关键：HTTP 200 但 data 为空（如 growth/info 返回 data:{}）不算成功，
+            # 必须继续尝试下一个端点，否则拿不到昵称/容量，也判断不出登录状态。
+            if not isinstance(data, dict) or len(data) == 0:
+                res.setdefault("user_empty_endpoints", []).append(u)
+                continue
+            nickname = (data.get("nickname", "") or data.get("nick_name", "")
+                        or data.get("nick", "") or data.get("user_name", ""))
+            if not nickname and isinstance(data.get("user"), dict):
+                u2 = data["user"]
+                nickname = u2.get("nickname", "") or u2.get("nick_name", "") or u2.get("nick", "")
             if nickname:
                 res["nickname"] = nickname
             total_space = data.get("total_space", 0) or data.get("total_capacity", 0)
@@ -162,6 +178,7 @@ def do_signin(call, cookie):
             cap_sign = data.get("cap_sign") or data.get("sign_daily_reward")
             if cap_sign:
                 res["cap_sign"] = cap_sign
+            res["user_endpoint_used"] = u
             user_ok = True
             break
         if isinstance(resp, dict) and resp.get("_error") == "html_response":
@@ -170,7 +187,7 @@ def do_signin(call, cookie):
         if code in (401, 403):
             res["user_last_resp"] = resp if isinstance(resp, dict) else {"_raw": str(resp)[:300]}
             continue
-        res["user_error"] = "HTTP %d" % code
+        res.setdefault("user_errors", []).append({"url": u, "http": code})
     if not user_ok and res.get("http_user") in (401, 403):
         res.update(status="error", reason="auth_failed",
                    hint="Cookie 无效或已过期（user/info 返回 %s）。请重新登录 pan.quark.cn 抓取完整 Cookie（含 ctoken、__pus、__puus、__uid）。" % res.get("http_user"))
@@ -260,17 +277,34 @@ def do_signin(call, cookie):
         elif raw_data is True:
             res["status"] = "ok"
             res["message"] = "签到成功"
-        # 空壳 200：code=0/message空/data={} —— 不能只看 sign 响应，复查 info 确认
+        # 空壳 200：code=0/message空/data={} —— 不能只看 sign 响应，多端点复查确认
         else:
-            # 夸克 sign 接口成功时经常返回 data:{}，真实状态要靠 growth/info 的 cap_sign 判断
+            # 夸克 sign 接口成功时经常返回 data:{}，真实状态要靠 info 端点的 cap_sign 判断。
+            # 注意 growth/info 在部分账号上同样返回 data:{}，所以要轮询多个参数组合。
             time.sleep(2)
-            vcode, vresp = call("GET", DRIVE_M_INFO_URL, None)
-            res["verify_http"] = vcode
+            verify_urls = [
+                DRIVE_M_INFO_URL,
+                DRIVE_M_BASE + "/info?pr=ucpro&fr=android&uc_param_str=",
+                DRIVE_M_BASE + "/info?pr=ucpro&fr=pc&uc_param_str=&device_id=&dfs=",
+                "https://drive-pc.quark.cn/1/clouddrive/capacity/growth/info?pr=ucpro&fr=pc&uc_param_str=",
+            ]
+            vcap = {}
             vdata = {}
-            if isinstance(vresp, dict) and isinstance(vresp.get("data"), dict):
-                vdata = vresp["data"]
-                res["verify_raw"] = vdata
-            vcap = vdata.get("cap_sign") if isinstance(vdata.get("cap_sign"), dict) else {}
+            for vu in verify_urls:
+                vcode, vresp = call("GET", vu, None)
+                res["verify_http"] = vcode
+                if not isinstance(vresp, dict):
+                    continue
+                vd = vresp.get("data")
+                if isinstance(vd, dict) and len(vd) > 0:
+                    vdata = vd
+                    res["verify_raw"] = vd
+                    res["verify_endpoint"] = vu
+                    if isinstance(vd.get("cap_sign"), dict):
+                        vcap = vd["cap_sign"]
+                        break
+                if isinstance(vcap, dict) and vcap:
+                    break
 
             if vcap.get("sign_daily") is True:
                 # 复查确认今天已签上——sign 的空 data 只是接口不回显奖励
@@ -281,7 +315,7 @@ def do_signin(call, cookie):
                 if v_days:
                     res["continuous_days"] = v_days
                 res["status"] = "ok"
-                res["message"] = "签到成功（sign 返回空 data，经 growth/info 复查确认 sign_daily=true）"
+                res["message"] = "签到成功（sign 返回空 data，经 info 复查确认 sign_daily=true）"
                 if res.get("reward_mb"):
                     res["message"] += "，获得 %sMB" % res["reward_mb"]
                 if res.get("continuous_days"):
@@ -297,13 +331,16 @@ def do_signin(call, cookie):
                     % (sign_endpoint_used or DRIVE_M_SIGN_URL)
                 )
             else:
-                # info 也没给出明确状态
+                # info 也没给出明确状态：至少把账号信息带出来，并说明原因
                 res["status"] = "unknown"
-                res["reason"] = "empty_success_response"
+                res["reason"] = "sign_verified_no_data"
+                tried = res.get("verify_endpoint") or DRIVE_M_INFO_URL
                 res["hint"] = (
-                    "sign 接口返回 HTTP 200 + code=0 但 data 为空；复查 growth/info 也未返回 "
-                    "cap_sign.sign_daily 字段，无法确认是否签到成功。"
-                    "请到 App/网页「签到领空间」页面查看今日是否已签并核对空间是否增加。"
+                    "sign 接口返回 HTTP 200 + code=0 但 data 为空（端点 %s）；"
+                    "复查 info 也没有返回 cap_sign 字段，无法从接口确认今日签到状态。"
+                    "这不是 Cookie 失效（账号信息已正常读取），而是该账号的 growth/info 接口不返回签到数据。"
+                    "请到 App/网页「签到领空间」页面看今日是否显示已签到。"
+                    % tried
                 )
             return res
     elif code == 400 or (isinstance(resp, dict) and resp.get("code") in (4001, 44210, -1)):
