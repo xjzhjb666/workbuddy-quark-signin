@@ -33,10 +33,28 @@ SIGN_URL = DRIVE_M_SIGN_URL
 USER_INFO_URL = DRIVE_M_INFO_URL
 BONUS_URL = PAN_BONUS_URL
 
-# 默认 User-Agent 建议与 Cookie 来源一致：PC 端 Cookie 用 PC UA，手机端 Cookie 用手机 UA
-DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+# User-Agent：夸克签到入口只存在于移动端，默认使用移动端 UA
+MOBILE_UA = ("Mozilla/5.0 (Linux; Android 13; M2101K6G Build/TKQ1.220829.002; wv) "
+             "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36")
+QUARK_APP_UA = MOBILE_UA + " quark/7.9.0.500"
+PC_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+         "Chrome/123.0.0.0 Safari/537.36 Edg/123.0.0.0")
+DEFAULT_UA = MOBILE_UA
+UA_ALIASES = {
+    "mobile": MOBILE_UA, "android": MOBILE_UA, "m": MOBILE_UA,
+    "app": QUARK_APP_UA, "quark": QUARK_APP_UA,
+    "pc": PC_UA, "desktop": PC_UA, "windows": PC_UA,
+}
 MAX_RETRIES = 2
 RETRY_DELAY = 1
+
+
+def resolve_ua(ua):
+    """支持 --ua pc / mobile / app 快捷写法，也接受完整 UA 字符串。"""
+    if not ua:
+        return DEFAULT_UA
+    key = str(ua).strip().lower()
+    return UA_ALIASES.get(key, ua)
 
 
 def bj_now():
@@ -86,14 +104,14 @@ def _looks_like_html(text):
 
 def make_client(cookie, ua):
     csrf = extract_csrf_token(cookie)
+    ua = resolve_ua(ua)
 
     def call_once(method, url, body=None):
-        # 最小请求头：多余的 Accept/Accept-Language 会触发 WAF 返回 HTML 首页(HTTP 200)
+        # 最小请求头：参考移动端真实协议，只带 Cookie / UA / Content-Type / CSRF。
+        # 额外发 Origin / Referer 会触发服务端 CORS 校验（403 Invalid CORS request）。
         headers = {
             "Cookie": cookie,
             "User-Agent": ua or DEFAULT_UA,
-            "Origin": "https://pan.quark.cn",
-            "Referer": "https://pan.quark.cn/",
             "Content-Type": "application/json",
         }
         csrf = extract_csrf_token(cookie)
@@ -194,7 +212,8 @@ def do_signin(call, cookie):
             res["http_sign"] = code
             res["sign_raw"] = resp
             already_reward = cap_sign.get("sign_daily_reward", 0)
-            res["reward_mb"] = round(already_reward / (1024 * 1024), 2) if isinstance(already_reward, (int, float)) else 0
+            # info 端点单位为 bytes（÷1048576 = MB）
+            res["reward_mb"] = round(already_reward / (1024 * 1024), 2) if isinstance(already_reward, (int, float)) and not isinstance(already_reward, bool) else 0
             res["continuous_days"] = cap_sign.get("sign_cyclic", 0) or cap_sign.get("progress", 0)
             res["status"] = "ok"
             res["message"] = "今日已签到（幂等跳过）"
@@ -232,11 +251,13 @@ def do_signin(call, cookie):
             reward = reward or data.get("cap_sign", {}).get("sign_daily_reward", 0)
         continuous = data.get("continuous", 0) or data.get("sign_cyclic", 0) or data.get("progress", 0)
 
-        # drive-m 的 sign_daily_reward 单位是 bytes，换算成 MB
+        # 单位换算（对齐 Go 参考实现）：
+        #   info 端点的 sign_daily_reward 单位是 bytes -> ÷1048576 得 MB
+        #   sign 端点返回的奖励单位是 1/2048 MB -> ÷2048 得 MB
         if isinstance(data.get("cap_sign"), dict) and data.get("cap_sign", {}).get("sign_daily_reward"):
             reward = data["cap_sign"]["sign_daily_reward"]
         if isinstance(reward, (int, float)) and not isinstance(reward, bool):
-            res["reward_mb"] = round(reward / (1024 * 1024), 2)
+            res["reward_mb"] = round(reward / 2048, 2)
         else:
             res["reward_mb"] = reward
         res["continuous_days"] = continuous
@@ -349,11 +370,73 @@ def do_signin(call, cookie):
     return res
 
 
+def format_human(result):
+    """把结果转成人类可读文本，直接打印在 Actions 日志里。"""
+    lines = []
+    lines.append("=" * 56)
+    lines.append("夸克网盘签到结果  %s" % (result.get("date", "")))
+    lines.append("=" * 56)
+
+    accounts = result.get("accounts") or []
+    if not accounts:
+        accounts = [result]
+    for acc in accounts:
+        idx = acc.get("account_index", 0)
+        nick = acc.get("nickname") or ""
+        lines.append("")
+        lines.append("【账号 %s%s】" % (idx, ("（%s）" % nick) if nick else ""))
+        status = acc.get("status")
+        if status == "ok":
+            lines.append("  状态：✅ 成功")
+            if acc.get("message"):
+                lines.append("  说明：%s" % acc["message"])
+            if acc.get("reward_mb"):
+                lines.append("  签到奖励：%s MB" % acc["reward_mb"])
+            if acc.get("bonus_mb"):
+                lines.append("  额外奖励：%s MB" % acc["bonus_mb"])
+            if acc.get("continuous_days"):
+                lines.append("  连续签到：%s 天" % acc["continuous_days"])
+            if acc.get("total_space_gb"):
+                lines.append("  当前空间：%s GB" % acc["total_space_gb"])
+        elif status == "error":
+            lines.append("  状态：❌ 失败")
+            lines.append("  原因：%s" % (acc.get("hint") or acc.get("reason") or "未知"))
+        else:
+            lines.append("  状态：⚠️ %s" % (status or "未知"))
+            if acc.get("reason"):
+                lines.append("  原因：%s" % acc["reason"])
+            if acc.get("hint"):
+                lines.append("  说明：%s" % acc["hint"])
+
+        # 关键诊断信息：出错时直接打印，避免翻日志
+        if acc.get("sign_endpoint_used"):
+            lines.append("  签到端点：%s" % acc["sign_endpoint_used"])
+        if acc.get("sign_skipped"):
+            lines.append("  已签到标记：sign_daily=true（跳过重复签到）")
+        if acc.get("http_user"):
+            lines.append("  用户信息 HTTP：%s" % acc["http_user"])
+        if acc.get("http_sign"):
+            lines.append("  签到接口 HTTP：%s" % acc["http_sign"])
+        if acc.get("csrf_sent") is False and status == "error":
+            lines.append("  CSRF：未提取到 ctoken，请重新抓取完整 Cookie")
+        raw = acc.get("sign_raw")
+        if status != "ok" and isinstance(raw, dict):
+            lines.append("  原始响应：%s" % json.dumps(raw, ensure_ascii=False)[:600])
+
+    lines.append("")
+    lines.append("整体状态：%s" % result.get("status", "未知"))
+    lines.append("=" * 56)
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description="夸克网盘自动签到领永久空间")
     parser.add_argument("--cookie", help="夸克网盘登录 Cookie（也可设环境变量 QUARK_COOKIE）")
-    parser.add_argument("--ua", help="User-Agent（也可设环境变量 QUARK_UA）")
+    parser.add_argument("--ua", help="User-Agent：pc / mobile / app，或完整 UA 字符串（也可设 QUARK_UA）")
     parser.add_argument("--accounts", help="多账号 JSON 数组（也可设环境变量 QUARK_ACCOUNTS）")
+    parser.add_argument("--json", action="store_true", help="只输出 JSON（默认输出可读文本）")
+    parser.add_argument("--output", help="把完整 JSON 结果写入指定文件")
+    parser.add_argument("--quiet", action="store_true", help="不打印可读文本")
     args = parser.parse_args()
 
     accounts_arg = args.accounts or os.environ.get("QUARK_ACCOUNTS", "")
@@ -368,10 +451,11 @@ def main():
         single_cookie = (args.cookie or os.environ.get("QUARK_COOKIE") or "").strip()
         single_ua = args.ua or os.environ.get("QUARK_UA", "")
         if not single_cookie:
-            print(json.dumps({"status": "error", "reason": "no_cookie",
-                              "hint": "缺少 Cookie。请通过 --cookie 传入，或设置环境变量 QUARK_COOKIE；"
-                                      "多账号请用 --accounts 或 QUARK_ACCOUNTS 传入 JSON 数组"},
-                             ensure_ascii=False))
+            err = {"status": "error", "reason": "no_cookie",
+                   "hint": "缺少 Cookie。请通过 --cookie 传入，或设置环境变量 QUARK_COOKIE；"
+                           "多账号请用 --accounts 或 QUARK_ACCOUNTS 传入 JSON 数组"}
+            print(json.dumps(err, ensure_ascii=False))
+            print("\n[错误] 缺少 Cookie —— 请在 GitHub 仓库 Secrets 中配置 QUARK_COOKIE。")
             return 2
         accounts = [{"cookie": single_cookie, "ua": single_ua}]
 
@@ -382,6 +466,7 @@ def main():
         call = make_client(cookie, ua)
         res = do_signin(call, cookie)
         res["account_index"] = idx
+        res["ua_used"] = resolve_ua(ua)
         results.append(res)
 
     overall = "ok"
@@ -401,7 +486,20 @@ def main():
         "accounts": results,
         "status": overall,
     }
-    print(json.dumps(output, ensure_ascii=False))
+    payload = json.dumps(output, ensure_ascii=False)
+
+    out_path = args.output or os.environ.get("QUARK_OUTPUT", "")
+    if out_path:
+        try:
+            with open(out_path, "w", encoding="utf-8") as f:
+                f.write(payload)
+        except Exception as e:
+            print("[警告] 写入结果文件失败：%s" % e)
+
+    if args.json:
+        print(payload)
+    elif not args.quiet:
+        print(format_human(output))
     return 0 if overall == "ok" else 5
 
 
