@@ -33,8 +33,11 @@ SIGN_URL = DRIVE_M_SIGN_URL
 USER_INFO_URL = DRIVE_M_INFO_URL
 BONUS_URL = PAN_BONUS_URL
 
-# 默认 User-Agent 建议与 Cookie 来源一致：PC 端 Cookie 用 PC UA，手机端 Cookie 用手机 UA
-DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+# 默认 User-Agent：夸克签到入口只存在于移动端，默认使用移动端 UA（对齐 Go 参考实现）
+# 如需 PC UA，设置环境变量 QUARK_UA 覆盖即可
+MOBILE_UA = ("Mozilla/5.0 (Linux; Android 13; M2101K6G Build/TKQ1.220829.002; wv) "
+             "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36")
+DEFAULT_UA = MOBILE_UA
 MAX_RETRIES = 2
 RETRY_DELAY = 1
 
@@ -88,12 +91,12 @@ def make_client(cookie, ua):
     csrf = extract_csrf_token(cookie)
 
     def call_once(method, url, body=None):
-        # 最小请求头：多余的 Accept/Accept-Language 会触发 WAF 返回 HTML 首页(HTTP 200)
+        # 最小请求头（对齐 Go 参考实现）：只带 Cookie + UA + Content-Type + CSRF。
+        # 不发 Origin / Referer —— 服务端 CORS 校验会拒绝（403 Invalid CORS request），
+        # 或返回 HTTP 200 + data:{} 的空壳响应。
         headers = {
             "Cookie": cookie,
             "User-Agent": ua or DEFAULT_UA,
-            "Origin": "https://pan.quark.cn",
-            "Referer": "https://pan.quark.cn/",
             "Content-Type": "application/json",
         }
         csrf = extract_csrf_token(cookie)
@@ -232,11 +235,11 @@ def do_signin(call, cookie):
             reward = reward or data.get("cap_sign", {}).get("sign_daily_reward", 0)
         continuous = data.get("continuous", 0) or data.get("sign_cyclic", 0) or data.get("progress", 0)
 
-        # drive-m 的 sign_daily_reward 单位是 bytes，换算成 MB
+        # sign 端点返回的奖励单位是 1/2048 MB（对齐 Go 参考实现：reward/2048 = MB）
         if isinstance(data.get("cap_sign"), dict) and data.get("cap_sign", {}).get("sign_daily_reward"):
             reward = data["cap_sign"]["sign_daily_reward"]
         if isinstance(reward, (int, float)) and not isinstance(reward, bool):
-            res["reward_mb"] = round(reward / (1024 * 1024), 2)
+            res["reward_mb"] = round(reward / 2048, 2)
         else:
             res["reward_mb"] = reward
         res["continuous_days"] = continuous
@@ -257,16 +260,51 @@ def do_signin(call, cookie):
         elif raw_data is True:
             res["status"] = "ok"
             res["message"] = "签到成功"
-        # 空壳 200：code=0/message空/data={} —— 不能确认真签到了
+        # 空壳 200：code=0/message空/data={} —— 不能只看 sign 响应，复查 info 确认
         else:
-            res["status"] = "unknown"
-            res["reason"] = "empty_success_response"
-            res["hint"] = (
-                "接口返回 HTTP 200 + code=0，但 data 为空、无奖励字段。"
-                "这通常表示请求命中了接口但参数/端点不匹配当前夸克版本，不能确认已领到空间。"
-                "请在浏览器打开 pan.quark.cn 登录后进入“签到领空间”，F12 Network 抓取实际签到请求"
-                "（URL、Request Headers、Payload、Response），把抓包信息发我对齐端点。"
-            )
+            # 夸克 sign 接口成功时经常返回 data:{}，真实状态要靠 growth/info 的 cap_sign 判断
+            time.sleep(2)
+            vcode, vresp = call("GET", DRIVE_M_INFO_URL, None)
+            res["verify_http"] = vcode
+            vdata = {}
+            if isinstance(vresp, dict) and isinstance(vresp.get("data"), dict):
+                vdata = vresp["data"]
+                res["verify_raw"] = vdata
+            vcap = vdata.get("cap_sign") if isinstance(vdata.get("cap_sign"), dict) else {}
+
+            if vcap.get("sign_daily") is True:
+                # 复查确认今天已签上——sign 的空 data 只是接口不回显奖励
+                v_reward = vcap.get("sign_daily_reward", 0)
+                if isinstance(v_reward, (int, float)) and not isinstance(v_reward, bool) and v_reward:
+                    res["reward_mb"] = round(v_reward / (1024 * 1024), 2)
+                v_days = vcap.get("sign_cyclic", 0) or vcap.get("progress", 0) or vcap.get("count", 0)
+                if v_days:
+                    res["continuous_days"] = v_days
+                res["status"] = "ok"
+                res["message"] = "签到成功（sign 返回空 data，经 growth/info 复查确认 sign_daily=true）"
+                if res.get("reward_mb"):
+                    res["message"] += "，获得 %sMB" % res["reward_mb"]
+                if res.get("continuous_days"):
+                    res["message"] += "，连续签到 %s 天" % res["continuous_days"]
+            elif vcap.get("sign_daily") is False:
+                # 复查明确显示今天还没签 —— 请求确实没生效
+                res["status"] = "error"
+                res["reason"] = "sign_not_effective"
+                res["hint"] = (
+                    "POST sign 返回 HTTP 200 + data 为空，复查 growth/info 显示 sign_daily=false，"
+                    "说明签到请求没有真正生效（端点为 %s）。"
+                    "需要抓取移动端 App 内实际签到请求的完整参数来对齐。"
+                    % (sign_endpoint_used or DRIVE_M_SIGN_URL)
+                )
+            else:
+                # info 也没给出明确状态
+                res["status"] = "unknown"
+                res["reason"] = "empty_success_response"
+                res["hint"] = (
+                    "sign 接口返回 HTTP 200 + code=0 但 data 为空；复查 growth/info 也未返回 "
+                    "cap_sign.sign_daily 字段，无法确认是否签到成功。"
+                    "请到 App/网页「签到领空间」页面查看今日是否已签并核对空间是否增加。"
+                )
             return res
     elif code == 400 or (isinstance(resp, dict) and resp.get("code") in (4001, 44210, -1)):
         msg = resp.get("message") or resp.get("msg") or "" if isinstance(resp, dict) else ""
