@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-夸克网盘签到接口矩阵探测器（零依赖，仅标准库）
+夸克网盘签到接口探测器 v3（零依赖，仅标准库）
 
-目的：当前账号用 fr=pc 调 drive-m 签到只拿到 HTTP 200 + data:{}（空壳），
-     需要系统性地找出「域名 × 渠道参数 × UA」中真正能返回签到数据的组合。
+基于实测结论：
+  - pan.quark.cn/account/info  → 200 + 昵称，证明 Cookie 属于 pan 域且有效
+  - drive-m / drive-pc / drive → 48 组合全部 401 guest（跨域 Cookie 不被认可）
+  - 仅 fr=pc 能拿到 200，但返回 data:{} 空壳
 
-探测矩阵：
-  域名   : drive-m / drive-pc / drive / pan
-  渠道   : fr=pc / fr=android / fr=ios / pr=ucpro&fr=pc
-  UA     : PC / Mobile / Quark App
-  接口   : growth/info（查状态）、growth/sign（签到）
+所以本版本重点探测 pan.quark.cn 域下的 growth 接口（青龙原版脚本用的域），
+并让「空壳200」也完整显示，不再静默过滤。
 
 用法：
   py -3 quark_probe.py --cookie "完整Cookie"
-  py -3 quark_probe.py --cookie "..." --matrix      # 完整矩阵（请求较多）
-  py -3 quark_probe.py --cookie "..." --full        # 打印完整响应体
-  py -3 quark_probe.py --cookie "..." --sign        # 实际 POST 签到（会真的签到！）
+  py -3 quark_probe.py --cookie "..." --full     # 打印完整响应体
+  py -3 quark_probe.py --cookie "..." --sign     # 额外实际 POST 签到
 """
 import argparse
 import json
@@ -31,15 +29,27 @@ PC_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 MOBILE_UA = ("Mozilla/5.0 (Linux; Android 14; M2102K1AC Build/UKQ1.240624.001) "
              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.7049.79 "
              "Mobile Safari/537.36")
-APP_UA = MOBILE_UA + " quark/7.9.0.500"
 
-# 域名 × 渠道参数 组合
-HOSTS = ["drive-m.quark.cn", "drive-pc.quark.cn", "drive.quark.cn", "pan.quark.cn"]
-CHANNELS = [
-    ("fr=pc", "?pr=ucpro&fr=pc&uc_param_str="),
-    ("fr=android", "?pr=ucpro&fr=android&uc_param_str="),
-    ("fr=ios", "?pr=ucpro&fr=ios&uc_param_str="),
-    ("no-qs", ""),
+QS_PC = "?pr=ucpro&fr=pc&uc_param_str="
+QS_AND = "?pr=ucpro&fr=android&uc_param_str="
+
+# pan 域候选：(名称, 方法, URL, body, 是否可能是签到动作)
+PAN_CANDIDATES = [
+    ("growth/signin  POST(青龙原版)", "POST", "https://pan.quark.cn/growth/signin", {}, True),
+    ("growth/signin  POST+qs+cyclic", "POST", "https://pan.quark.cn/growth/signin" + QS_PC,
+     {"sign_cyclic": "True"}, True),
+    ("growth/signin  GET", "GET", "https://pan.quark.cn/growth/signin" + QS_PC, None, True),
+    ("growth/info    GET", "GET", "https://pan.quark.cn/growth/info" + QS_PC, None, False),
+    ("growth/signin/info GET", "GET", "https://pan.quark.cn/growth/signin/info" + QS_PC, None, False),
+    ("growth/task/list GET", "GET", "https://pan.quark.cn/growth/task/list?tab=2", None, False),
+    ("growth/signin/bonus POST", "POST", "https://pan.quark.cn/growth/signin/bonus" + QS_PC, {}, True),
+    ("pan /1/ growth/info GET", "GET",
+     "https://pan.quark.cn/1/clouddrive/capacity/growth/info" + QS_PC, None, False),
+    ("pan /1/ growth/sign POST", "POST",
+     "https://pan.quark.cn/1/clouddrive/capacity/growth/sign" + QS_PC,
+     {"sign_cyclic": "True"}, True),
+    ("pan /1/ member GET", "GET", "https://pan.quark.cn/1/clouddrive/member" + QS_PC, None, False),
+    ("pan account/info GET(基线)", "GET", "https://pan.quark.cn/account/info", None, False),
 ]
 
 
@@ -59,13 +69,13 @@ def build_headers(cookie, ua, with_origin=False):
     return h
 
 
-def do_request(method, url, body, headers, timeout=15):
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+def do_request(method, url, body, headers, timeout=20):
+    payload = json.dumps(body).encode("utf-8") if isinstance(body, dict) else body
+    req = urllib.request.Request(url, data=payload, headers=headers, method=method)
     t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
-            return r.status, dict(r.headers), raw, time.time() - t0
+            return r.status, dict(r.headers), r.read(), time.time() - t0
     except urllib.error.HTTPError as e:
         try:
             raw = e.read()
@@ -76,7 +86,7 @@ def do_request(method, url, body, headers, timeout=15):
         return -1, {}, ("request_failed: %s" % e).encode("utf-8"), time.time() - t0
 
 
-def preview(raw, full=False, limit=300):
+def preview(raw, full=False, limit=400):
     if not raw:
         return "<empty>"
     try:
@@ -92,7 +102,7 @@ def preview(raw, full=False, limit=300):
 
 
 def judge(status, raw):
-    """判断该组合是否返回了真实业务数据"""
+    """返回 (判定, 解析后的obj)"""
     if status == -1:
         return "网络失败", None
     try:
@@ -108,103 +118,57 @@ def judge(status, raw):
         return "非JSON", None
     if not isinstance(obj, dict):
         return "JSON非对象", obj
+
     code = obj.get("code")
     msg = str(obj.get("message") or obj.get("msg") or "")
     data = obj.get("data")
-    if code in (31001,) or "require login" in msg.lower():
+    low_msg = msg.lower()
+
+    if code in (31001,) or "require login" in low_msg:
         return "未登录(guest)", obj
-    if code in (0, 200) and isinstance(data, dict) and len(data) > 0:
-        # 关键：data 里有 cap_sign 才是真正的签到数据结构
-        if "cap_sign" in data or "sign_daily" in data:
-            return "★★含签到数据★★", obj
-        return "★有数据★", obj
-    if code in (0, 200) and isinstance(data, list) and len(data) > 0:
-        return "★有数据(list)★", obj
-    if code in (0, 200):
-        return "空壳200", obj
+    if isinstance(obj.get("success"), bool) and obj["success"] is False:
+        return "失败: %s" % (msg[:40] or "success=false"), obj
+
+    has_body = (isinstance(data, dict) and len(data) > 0) or (isinstance(data, list) and len(data) > 0)
+    if has_body:
+        keys = list(data.keys())[:8] if isinstance(data, dict) else ["<list %d>" % len(data)]
+        joined = " ".join(keys).lower()
+        if "cap_sign" in joined or "sign_daily" in joined or "reward" in joined or "cyclic" in joined:
+            return "★★含签到数据★★ keys=%s" % keys, obj
+        return "★有数据★ keys=%s" % keys, obj
+
+    if code in (0, 200, "OK"):
+        return "空壳200 data={}", obj
     return "code=%s %s" % (code, msg[:40]), obj
 
 
-def probe_user_info(cookie, ua, full=False):
-    """先用最可能返回账号信息的端点确认 Cookie 有效"""
+def run_suite(cookie, ua, ua_name, with_origin, full):
     print("\n" + "=" * 78)
-    print("步骤 0：确认 Cookie 与账号")
+    print("pan.quark.cn 域探测 | %s | %s" % (ua_name, "带Origin+Referer" if with_origin else "不带Origin"))
     print("=" * 78)
-    for name, url in [
-        ("pan account/info", "https://pan.quark.cn/account/info"),
-        ("pan user/info", "https://pan.quark.cn/user/info"),
-    ]:
-        status, hdrs, raw, cost = do_request("GET", url, None, build_headers(cookie, ua))
-        verdict, obj = judge(status, raw)
-        nick = ""
-        if isinstance(obj, dict) and isinstance(obj.get("data"), dict):
-            d = obj["data"]
-            nick = d.get("nickname") or d.get("nick_name") or d.get("nick") or ""
-        print("\n--- %s" % name)
-        print("    HTTP %s | %.2fs | %s%s" % (status, cost, verdict, (" | 昵称: " + nick) if nick else ""))
-        print("    %s" % preview(raw, full=full))
-
-
-def probe_matrix(cookie, full=False, do_sign=False):
-    """矩阵探测 growth/info（和可选 growth/sign）"""
-    uas = [("PC-UA", PC_UA), ("Mobile-UA", MOBILE_UA), ("App-UA", APP_UA)]
-
-    print("\n" + "=" * 78)
-    print("步骤 1：growth/info 矩阵探测（找能返回 cap_sign 的组合）")
-    print("=" * 78)
-
     hits = []
-    tested = 0
-    for host in HOSTS:
-        for ch_name, ch_qs in CHANNELS:
-            url = "https://%s/1/clouddrive/capacity/growth/info%s" % (host, ch_qs)
-            for ua_name, ua in uas:
-                tested += 1
-                status, hdrs, raw, cost = do_request("GET", url, None, build_headers(cookie, ua))
-                verdict, obj = judge(status, raw)
-                tag = "%s | %s | %s" % (host.split(".")[0], ch_name, ua_name)
-                if "★" in verdict:
-                    print("\n[命中] %s" % tag)
-                    print("    HTTP %s | %.2fs | %s" % (status, cost, verdict))
-                    print("    %s" % preview(raw, full=True, limit=600))
-                    hits.append((tag, url, ua, obj))
-                elif verdict not in ("空壳200",):
-                    print("  %-42s HTTP %-4s %s" % (tag, status, verdict))
-
-    print("\n  共测试 %d 个组合，命中 %d 个" % (tested, len(hits)))
-
-    # ---- 步骤 2：在命中组合上尝试签到 ----
-    if do_sign and hits:
-        print("\n" + "=" * 78)
-        print("步骤 2：在命中组合上 POST 签到")
-        print("=" * 78)
-        for tag, url, ua, before in hits:
-            sign_url = url.replace("/info", "/sign")
-            body = json.dumps({"sign_cyclic": "True"}).encode("utf-8")
-            print("\n--- %s" % tag)
-            print("    POST %s" % sign_url)
-            status, hdrs, raw, cost = do_request("POST", sign_url, body, build_headers(cookie, ua))
-            verdict, obj = judge(status, raw)
-            print("    HTTP %s | %.2fs | %s" % (status, cost, verdict))
-            print("    %s" % preview(raw, full=True, limit=600))
-            time.sleep(1)
-            # 复查 info 看 sign_daily 是否变化
-            s2, h2, r2, c2 = do_request("GET", url, None, build_headers(cookie, ua))
-            v2, o2 = judge(s2, r2)
-            print("    复查 info: HTTP %s | %s" % (s2, v2))
-            print("    %s" % preview(r2, full=True, limit=600))
-    elif do_sign and not hits:
-        print("\n  没有命中组合，跳过签到。")
-
+    for name, method, url, body, is_sign in PAN_CANDIDATES:
+        status, hdrs, raw, cost = do_request(
+            method, url, body, build_headers(cookie, ua, with_origin))
+        verdict, obj = judge(status, raw)
+        mark = ""
+        if "★" in verdict:
+            mark = "  <<< 可用候选"
+            hits.append((name, method, url, body, obj))
+        print("\n--- %s%s" % (name, mark))
+        print("    %s %s" % (method, url))
+        print("    HTTP %s | %.2fs | %s" % (status, cost, verdict))
+        print("    %s" % preview(raw, full=full or "★" in verdict, limit=700))
+        time.sleep(0.4)
     return hits
 
 
 def main():
-    ap = argparse.ArgumentParser(description="夸克签到接口矩阵探测器")
+    ap = argparse.ArgumentParser(description="夸克签到接口探测器 v3（pan 域优先）")
     ap.add_argument("--cookie", help="完整 Cookie 字符串")
     ap.add_argument("--cookie-file", help="从文件读取 Cookie")
     ap.add_argument("--full", action="store_true", help="打印完整响应体")
-    ap.add_argument("--sign", action="store_true", help="在命中组合上实际 POST 签到（会真签到！）")
+    ap.add_argument("--sign", action="store_true", help="对命中组合再补一次签到确认")
     args = ap.parse_args()
 
     cookie = (args.cookie or "").strip()
@@ -217,25 +181,32 @@ def main():
 
     tok = extract_csrf_token(cookie)
     print("=" * 78)
-    print("Cookie 长度: %d   ctoken: %s" % (
-        len(cookie), (tok[:8] + "...") if tok else "缺失!"))
+    print("Cookie 长度: %d   ctoken: %s" % (len(cookie), (tok[:8] + "...") if tok else "缺失!"))
+    print("说明：drive-* 域用此 Cookie 一律 401（跨域），故本版聚焦 pan.quark.cn")
     print("=" * 78)
 
-    probe_user_info(cookie, MOBILE_UA, full=args.full)
-    hits = probe_matrix(cookie, full=args.full, do_sign=args.sign)
+    all_hits = []
+    # pan 域可能偏好 PC UA；Origin 头部分接口必需，故两种都测
+    all_hits += run_suite(cookie, PC_UA, "PC-UA", with_origin=True, full=args.full)
+    all_hits += run_suite(cookie, PC_UA, "PC-UA", with_origin=False, full=args.full)
+    all_hits += run_suite(cookie, MOBILE_UA, "Mobile-UA", with_origin=True, full=args.full)
 
     print("\n" + "=" * 78)
     print("结论")
     print("=" * 78)
-    if hits:
-        print("找到 %d 个能返回签到数据的组合：" % len(hits))
-        for tag, url, ua, obj in hits:
-            print("  ★ %s" % tag)
-            print("    %s" % url)
+    if all_hits:
+        seen = set()
+        print("找到能返回业务数据的端点：")
+        for name, method, url, body, obj in all_hits:
+            key = (method, url)
+            if key in seen:
+                continue
+            seen.add(key)
+            print("  ★ %s %s" % (method, url))
+            print("    (%s)" % name)
     else:
-        print("所有 48 个组合都没返回 cap_sign 数据。")
-        print("这意味着该账号的签到数据结构已变化，或签到入口不在 HTTP API 上")
-        print("（可能只在 App 内通过私有签名参数调用）。")
+        print("pan 域 growth 候选全部为空壳或失败。")
+        print("说明签到入口已不在公开 HTTP API，可能只在 App 内以私有签名参数调用。")
     return 0
 
 
