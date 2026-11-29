@@ -34,11 +34,11 @@ jobs:
           QUARK_ACCOUNTS: ${{ secrets.QUARK_ACCOUNTS }}
         run: |
           set +e
-          PYTHONIOENCODING=utf-8 python quark_signin.py > result.json 2>&1
+          PYTHONIOENCODING=utf-8 python -u quark_signin.py --output result.json
           CODE=$?
           echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "===== 退出码: $CODE ====="
           set -e
-          cat result.json
           exit 0
 
       - name: Write job summary
@@ -59,52 +59,38 @@ jobs:
               idx = acc.get("account_index", "?")
               nickname = acc.get("nickname", "")
               status = acc.get("status")
-              http_sign = acc.get("http_sign")
               lines.append(f"### 账号 {idx}" + (f"（{nickname}）" if nickname else ""))
+
+              # 账号与空间信息始终显示
+              bits = []
+              if acc.get("total_human") and acc.get("total_human") != "0":
+                  bits.append(f"总空间 {acc.get('total_human')}")
+              if acc.get("used_human") and acc.get("used_human") != "0":
+                  bits.append(f"已用 {acc.get('used_human')}")
+              if bits:
+                  lines.append("- " + "，".join(bits))
+              lines.append(f"- 签到奖励空间：{acc.get('sign_reward_before_human','0')} "
+                           f"→ {acc.get('sign_reward_after_human','0')}")
+
               if status == "ok":
-                  lines.append("✅ 签到成功")
+                  lines.append(f"✅ **签到成功**，本次获得 {acc.get('sign_delta_human','0')}")
                   if acc.get("message"):
                       lines.append(f"- {acc.get('message')}")
-                  if acc.get("reward_mb"):
-                      lines.append(f"- 签到奖励：{acc.get('reward_mb')}MB")
-                  if acc.get("bonus_mb"):
-                      lines.append(f"- 额外奖励：{acc.get('bonus_mb')}MB")
-                  if acc.get("continuous_days"):
-                      lines.append(f"- 连续签到：{acc.get('continuous_days')} 天")
-                  if acc.get("total_space_gb"):
-                      lines.append(f"- 网盘空间：{acc.get('total_space_gb')}GB")
               elif status == "error":
-                  lines.append("❌ 签到失败")
-                  if acc.get("reason") == "no_cookie":
-                      lines.append(f"- 原因：{acc.get('hint')}")
-                  elif acc.get("reason") == "auth_failed":
-                      lines.append(f"- 原因：Cookie 失效或过期（HTTP {http_sign}）")
-                  elif acc.get("reason") == "sign_not_effective":
-                      lines.append(f"- 原因：签到请求未生效，接口确认今日未签到")
-                  else:
-                      lines.append(f"- HTTP {http_sign}，原因：{acc.get('hint','未知')}")
+                  lines.append("❌ **签到失败**")
+                  lines.append(f"- 原因：{acc.get('hint') or acc.get('reason')}")
               else:
-                  lines.append(f"> 状态：{status or '未知'}")
-                  if acc.get("reason"):
-                      lines.append(f"- 原因：{acc.get('reason')}")
+                  lines.append(f"⚠️ **状态未确认**（{acc.get('reason','')}）")
                   if acc.get("hint"):
-                      lines.append(f"- 说明：{acc.get('hint')}")
-              # 账号信息：昵称/容量/登录状态，无论成功失败都显示
-              info_bits = []
-              if nickname:
-                  info_bits.append(f"昵称 {nickname}")
-              if acc.get("total_space_gb"):
-                  info_bits.append(f"总空间 {acc.get('total_space_gb')}GB")
-              if acc.get("used_space_gb"):
-                  info_bits.append(f"已用 {acc.get('used_space_gb')}GB")
-              if info_bits:
-                  lines.append("- 账号信息：" + "，".join(info_bits))
-              elif acc.get("user_empty_endpoints"):
-                  lines.append("- 账号信息：接口能登录，但未返回昵称/容量字段")
-              if acc.get("sign_endpoint_used"):
-                  lines.append(f"- 签到端点：`{acc.get('sign_endpoint_used')}`")
-              if acc.get("sign_skipped"):
-                  lines.append("- 今日已签（sign_daily=true），跳过重复提交")
+                      lines.append(f"- {acc.get('hint')}")
+
+              attempts = acc.get("sign_attempts") or []
+              if attempts:
+                  lines.append("")
+                  lines.append("| 端点 | HTTP | 结果 |")
+                  lines.append("|---|---|---|")
+                  for a in attempts:
+                      lines.append(f"| {a.get('name','')} | {a.get('http','')} | {a.get('result','')} |")
               return lines
 
           print("## 夸克网盘签到结果")
@@ -146,22 +132,21 @@ jobs:
           def acct_line(acc):
               nickname = acc.get("nickname", "")
               status = acc.get("status")
+              space = ""
+              if acc.get("total_human") and acc.get("total_human") != "0":
+                  space = f"（总 {acc.get('total_human')}，已用 {acc.get('used_human','0')}）"
+              who = f"（{nickname}）" if nickname else ""
+              reward_line = (f"签到奖励 {acc.get('sign_reward_before_human','0')} "
+                             f"→ {acc.get('sign_reward_after_human','0')}")
               if status == "ok":
-                  msg = "✅ 签到成功"
-                  if nickname:
-                      msg += f"（{nickname}）"
-                  if acc.get("message"):
-                      msg += f"：{acc.get('message')}"
-                  if acc.get("bonus_mb"):
-                      msg += f"，额外奖励 {acc.get('bonus_mb')}MB"
-                  return msg
+                  return f"✅ 签到成功{who}{space}：本次获得 {acc.get('sign_delta_human','0')}；{reward_line}"
               if status == "error":
                   if acc.get("reason") == "no_cookie":
                       return "❌ 签到失败：缺少 Cookie"
                   if acc.get("reason") == "auth_failed":
-                      return "❌ 签到失败：Cookie 已失效（401/403）"
-                  return f"❌ 签到失败：HTTP {acc.get('http_sign','?')}"
-              return f"⚠️ 签到状态：{status or '未知'}"
+                      return f"❌ 签到失败{who}：Cookie 已失效"
+                  return f"❌ 签到失败{who}：{acc.get('hint') or acc.get('reason')}"
+              return f"⚠️ 未确认{who}{space}：{acc.get('reason','')}；{reward_line}"
 
           date = d.get("date", "")
           overall = d.get("status", "未知")
