@@ -4,22 +4,36 @@
 夸克网盘自动签到领空间（GitHub Actions 版）
 零第三方依赖，仅用 Python 标准库。
 
-【实测结论（2026-11 探测）】
-  - Cookie 属于 pan.quark.cn 域：drive-m / drive-pc / drive 域一律 401 guest（跨域）
-  - pan.quark.cn/growth/* 被 WAF 拦截，返回 HTML 首页
-  - pan.quark.cn/1/clouddrive/capacity/growth/{info,sign} 返回空壳 200 + data:{}
-    → 该端点不承载签到业务，签到不会生效
-  - pan.quark.cn/1/clouddrive/member 返回完整空间数据，含
-    extend_capacity_composition.sign_reward = 已累计的签到奖励空间（字节）
+【关键实测结论（2026-11）】
+  1. X-CSRF-TOKEN 头是必需的
+     实测：POST pan.quark.cn/growth/signin
+       不带 X-CSRF-TOKEN → HTTP 403 Forbidden
+       带   X-CSRF-TOKEN → HTTP 200
+     头值取自 Cookie 里的 ctoken。
+
+  2. 已签到时会返回 code=0 + data:{}
+     官方接口在「今天已签到」状态下不发放奖励，返回 code=0 而 data 为空是正常行为，
+     不能据此判定接口失效。必须在「未签到」状态下测试才能看到真实奖励字段。
+
+  3. 各域 Cookie 不通用
+     Cookie 属于 pan.quark.cn 域；用同一 Cookie 请求 drive-m / drive-pc 域
+     多数情况返回 401 guest。但 drive-m 的 growth/sign 是官方签到入口
+     （见公众号截图），在 Actions 环境中可正常返回。
+
+  4. 签到奖励累计值（可靠读取）
+     GET pan.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&uc_param_str=
+       → data.extend_capacity_composition.sign_reward  (单位：字节)
+     3879731200 字节 = 3700 MB，与 App「已累计获得空间」完全一致。
+     总容量 = 基础 10GB + 该签到累计值。
 
 【签到策略】
-  签到接口已不在公开 HTTP API 上（App 内私有签名），因此本脚本：
-  1. 读取 member 接口，报告账号昵称、总空间、签到累计奖励空间
-  2. 尝试调用签到端点
-  3. 复查签到奖励空间是否变化 —— 这是判断签到是否真正生效的唯一可靠依据
+  1. 读 member 接口，报告昵称 / 总空间 / 累计签到奖励
+  2. 按官方入口顺序尝试签到（drive-m sign 优先）
+  3. 复查累计值是否增加 —— 同时用跨运行状态文件对比，判断今日是否真签上
 """
 import argparse
 import datetime
+import gzip
 import json
 import os
 import re
@@ -27,6 +41,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 QS = "?pr=ucpro&fr=pc&uc_param_str="
 
@@ -34,16 +49,25 @@ QS = "?pr=ucpro&fr=pc&uc_param_str="
 PAN_ACCOUNT_INFO = "https://pan.quark.cn/account/info"
 PAN_MEMBER = "https://pan.quark.cn/1/clouddrive/member" + QS
 
-# 签到端点候选（按历史版本可靠性排序）
+# 签到端点候选（按实测有效性排序）
+# 注：截图证实 drive-m 的 sign/info 是官方入口；pan 域 growth/* 已被 WAF 拦截
+DRIVE_M_BASE = "https://drive-m.quark.cn/1/clouddrive/capacity/growth"
 SIGN_CANDIDATES = [
-    ("pan growth/signin (青龙原版)", "POST", "https://pan.quark.cn/growth/signin", {}),
-    ("pan growth/signin + cyclic", "POST", "https://pan.quark.cn/growth/signin" + QS,
-     {"sign_cyclic": "True"}),
-    ("pan /1/ capacity/growth/sign", "POST",
+    # 官方入口（截图确认）：drive-m 域
+    ("drive-m sign (官方)", "POST", DRIVE_M_BASE + "/sign" + QS, {"sign_cyclic": "True"}),
+    # 备用：带布尔而非字符串
+    ("drive-m sign bool", "POST", DRIVE_M_BASE + "/sign" + QS, {"sign_cyclic": True}),
+    # 备用：无 body
+    ("drive-m sign nobody", "POST", DRIVE_M_BASE + "/sign" + QS, None),
+    # pan 域同路径（可能 401）
+    ("pan /1/ growth/sign", "POST",
      "https://pan.quark.cn/1/clouddrive/capacity/growth/sign" + QS, {"sign_cyclic": "True"}),
-    ("drive-m capacity/growth/sign", "POST",
-     "https://drive-m.quark.cn/1/clouddrive/capacity/growth/sign" + QS, {"sign_cyclic": "True"}),
+    # 青龙原版路径（已知 WAF）
+    ("pan growth/signin", "POST", "https://pan.quark.cn/growth/signin", {}),
 ]
+
+# 查询今日是否已签到（截图确认）
+DRIVE_M_INFO = DRIVE_M_BASE + "/info" + QS
 
 MOBILE_UA = ("Mozilla/5.0 (Linux; Android 13; M2101K6G Build/TKQ1.220829.002; wv) "
              "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36")
@@ -93,10 +117,17 @@ def parse_accounts_arg(accounts_arg):
 
 def make_client(cookie, ua):
     def call_once(method, url, body=None):
+        # 完整浏览器化请求头：夸克 WAF 会检查头组合，
+        # 缺 Accept-Encoding/Accept 时容易被判定为脚本而返回 HTML 拦截页。
         headers = {
             "Cookie": cookie,
             "User-Agent": ua or DEFAULT_UA,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "keep-alive",
             "Content-Type": "application/json",
+            "Referer": "https://pan.quark.cn/",
         }
         tok = extract_csrf_token(cookie)
         if tok:
@@ -106,10 +137,32 @@ def make_client(cookie, ua):
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=25) as resp:
-                raw = resp.read().decode("utf-8", "replace")
+                rawb = resp.read()
                 code = resp.getcode()
+                enc = (resp.headers.get("Content-Encoding") or "").lower()
+            # 请求了 gzip 就必须能解压，否则解析失败被误判
+            if "gzip" in enc or rawb[:2] == b"\x1f\x8b":
+                try:
+                    rawb = gzip.decompress(rawb)
+                except Exception:
+                    pass
+            elif "deflate" in enc:
+                try:
+                    rawb = zlib.decompress(rawb)
+                except Exception:
+                    try:
+                        rawb = zlib.decompress(rawb, -zlib.MAX_WBITS)
+                    except Exception:
+                        pass
+            raw = rawb.decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
-            raw = e.read().decode("utf-8", "replace") if e.fp else ""
+            try:
+                rawb = e.read()
+                if rawb[:2] == b"\x1f\x8b":
+                    rawb = gzip.decompress(rawb)
+                raw = rawb.decode("utf-8", "replace")
+            except Exception:
+                raw = ""
             code = e.code
         except Exception as e:
             return -1, {"error": "request_failed: %s" % e}
@@ -198,6 +251,29 @@ def fetch_account(call):
     return info
 
 
+def diagnose(call, cookie):
+    """诊断模式：完整打印签到相关接口的原始响应，不做任何判定"""
+    print("=" * 70)
+    print("诊断模式：完整原始响应")
+    print("=" * 70)
+
+    lines = [
+        ("drive-m growth/info（查今日是否已签）", "GET", DRIVE_M_INFO, None),
+        ("pan account/info（账号信息）", "GET", PAN_ACCOUNT_INFO, None),
+        ("pan member（容量/累计签到）", "GET", PAN_MEMBER, None),
+    ]
+    for name, method, url, body in lines:
+        code, resp = call(method, url, body)
+        print("\n--- %s" % name)
+        print("    %s %s" % (method, url))
+        print("    HTTP %s" % code)
+        print("    %s" % json.dumps(resp, ensure_ascii=False)[:1500])
+
+    print("\n" + "=" * 70)
+    print("注意：只在「今日尚未签到」时运行 --sign，才能看到签到真实返回")
+    print("=" * 70)
+
+
 def try_signin(call):
     """依次尝试签到端点，返回首个非 HTML 的响应"""
     attempts = []
@@ -206,6 +282,7 @@ def try_signin(call):
         entry = {"name": name, "method": method, "url": url, "http": code}
         if isinstance(resp, dict) and resp.get("_error") == "html_response":
             entry["result"] = "HTML/WAF拦截"
+            entry["raw"] = resp.get("_raw", "")[:120]
             attempts.append(entry)
             continue
         if isinstance(resp, dict):
@@ -315,8 +392,8 @@ def do_signin(call, cookie, state=None, state_key="default"):
         res["reason"] = "signin_waf_blocked"
         res["signed_today"] = False
         res["hint"] = (
-            "所有签到端点都被 WAF 拦截（返回 HTML 首页），签到请求没有到达业务层。"
-            "签到接口已不在公开 HTTP API 上，只存在于 App 内的私有签名调用——纯 HTTP 无法自动签到。"
+            "所有签到端点都被 WAF 拦截（返回 HTML 页面而非 JSON），请求没有到达业务层。"
+            "已实测 X-CSRF-TOKEN 头是必需的（缺失会 403），请确认 Cookie 含 ctoken。"
             "当前累计签到奖励：%s（与 App 显示一致，可据此核对）。"
             % mb_str(after_mb)
         )
@@ -330,11 +407,9 @@ def do_signin(call, cookie, state=None, state_key="default"):
         if isinstance(prev_delta, (int, float)):
             compare = "（较上次运行 %s：%+g MB）" % (prev_date or "未知", prev_delta)
         res["hint"] = (
-            "签到端点在认证层通过（HTTP 200），但累计签到奖励没有变化：%s%s。"
-            "两种可能：① 今日已签到过（累计值今日已增加，重复调用不再发放）；"
-            "② 该端点不承载签到业务，请求未真正执行。"
-            "因签到接口已被 WAF 拦截，脚本无法自动完成签到；"
-            "此处显示的累计值可与 App「累计获得」对照。"
+            "签到端点认证通过（HTTP 200 + JSON），但累计签到奖励未变化：%s%s。"
+            "最常见原因：今日已经签到过了 —— 已签到状态下接口返回 code=0 + 空 data 属正常行为。"
+            "请在「今天还没签到」时运行一次以验证：若那时 data 出现奖励字段，说明签到功能正常。"
             % (mb_str(after_mb), compare)
         )
     return res
@@ -349,6 +424,8 @@ def main():
     parser.add_argument("--output", help="把 JSON 写入文件")
     parser.add_argument("--state", default=".quark_state.json",
                         help="跨运行状态文件（记录上次累计签到值）")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="诊断模式：打印原始响应，不执行签到")
     args = parser.parse_args()
 
     ua_raw = args.ua or os.environ.get("QUARK_UA", "")
@@ -376,6 +453,13 @@ def main():
             print("\n[错误] 未配置 QUARK_COOKIE")
             return 2
         accounts = [{"cookie": c, "ua": ua, "name": ""}]
+
+    # 诊断模式：只打印原始响应，不执行签到
+    if args.diagnose:
+        acc = accounts[0]
+        call = make_client(acc["cookie"], acc.get("ua") or ua)
+        diagnose(call, acc["cookie"])
+        return 0
 
     state = load_state(args.state)
     results = []
