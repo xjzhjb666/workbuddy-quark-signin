@@ -5,6 +5,13 @@ on:
     # 每天 UTC 00:15 = 北京时间 08:15
     - cron: '15 0 * * *'
   workflow_dispatch:
+    inputs:
+      diagnose:
+        description: "诊断模式：打印原始响应，不签到"
+        required: false
+        default: "false"
+        type: choice
+        options: ["false", "true"]
 
 permissions:
   contents: read
@@ -34,7 +41,9 @@ jobs:
           QUARK_ACCOUNTS: ${{ secrets.QUARK_ACCOUNTS }}
         run: |
           set +e
-          PYTHONIOENCODING=utf-8 python -u quark_signin.py --output result.json
+          EXTRA=""
+          if [ "${{ inputs.diagnose }}" = "true" ]; then EXTRA="--diagnose"; fi
+          PYTHONIOENCODING=utf-8 python -u quark_signin.py --output result.json $EXTRA
           CODE=$?
           echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
           echo "===== 退出码: $CODE ====="
