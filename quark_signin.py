@@ -50,24 +50,33 @@ PAN_ACCOUNT_INFO = "https://pan.quark.cn/account/info"
 PAN_MEMBER = "https://pan.quark.cn/1/clouddrive/member" + QS
 
 # 签到端点候选（按实测有效性排序）
-# 注：截图证实 drive-m 的 sign/info 是官方入口；pan 域 growth/* 已被 WAF 拦截
+# 抓包证实：App 真实连接的是 drive-member.quark.cn（Spring 后端，0.2s 响应）
+# drive-m.quark.cn 虽返回 200 但只回空壳 data:{}，不执行业务（20s 响应，旧服务）
+DRIVE_MEMBER_BASE = "https://drive-member.quark.cn/1/clouddrive/capacity/growth"
 DRIVE_M_BASE = "https://drive-m.quark.cn/1/clouddrive/capacity/growth"
+
 SIGN_CANDIDATES = [
-    # 官方入口（截图确认）：drive-m 域
-    ("drive-m sign (官方)", "POST", DRIVE_M_BASE + "/sign" + QS, {"sign_cyclic": "True"}),
-    # 备用：带布尔而非字符串
-    ("drive-m sign bool", "POST", DRIVE_M_BASE + "/sign" + QS, {"sign_cyclic": True}),
-    # 备用：无 body
-    ("drive-m sign nobody", "POST", DRIVE_M_BASE + "/sign" + QS, None),
-    # pan 域同路径（可能 401）
+    # ★ 抓包确认的 App 真实域名（优先）
+    ("drive-member sign (App真实)", "POST", DRIVE_MEMBER_BASE + "/sign" + QS,
+     {"sign_cyclic": "True"}),
+    ("drive-member sign bool", "POST", DRIVE_MEMBER_BASE + "/sign" + QS,
+     {"sign_cyclic": True}),
+    ("drive-member sign nobody", "POST", DRIVE_MEMBER_BASE + "/sign" + QS, None),
+    # 旧域名（已知只回空壳）
+    ("drive-m sign (空壳)", "POST", DRIVE_M_BASE + "/sign" + QS, {"sign_cyclic": "True"}),
+    # pan 域同路径
     ("pan /1/ growth/sign", "POST",
      "https://pan.quark.cn/1/clouddrive/capacity/growth/sign" + QS, {"sign_cyclic": "True"}),
     # 青龙原版路径（已知 WAF）
     ("pan growth/signin", "POST", "https://pan.quark.cn/growth/signin", {}),
 ]
 
-# 查询今日是否已签到（截图确认）
-DRIVE_M_INFO = DRIVE_M_BASE + "/info" + QS
+# 查询今日是否已签到（优先 App 真实域名）
+INFO_CANDIDATES = [
+    ("drive-member info (App真实)", "GET", DRIVE_MEMBER_BASE + "/info" + QS, None),
+    ("drive-m info (旧)", "GET", DRIVE_M_BASE + "/info" + QS, None),
+]
+DRIVE_M_INFO = DRIVE_MEMBER_BASE + "/info" + QS
 
 MOBILE_UA = ("Mozilla/5.0 (Linux; Android 13; M2101K6G Build/TKQ1.220829.002; wv) "
              "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36")
