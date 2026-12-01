@@ -163,6 +163,8 @@ def verdict(code, obj):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cookie", required=True)
+    ap.add_argument("--sign", action="store_true",
+                    help="兼容参数：本版本已内置签到变体探测，此开关不影响结果")
     args = ap.parse_args()
     cookie = args.cookie.strip()
 
