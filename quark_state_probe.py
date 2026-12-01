@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-夸克签到状态接口探测器（零依赖）
+夸克签到接口探测 v4 —— 聚焦 App 发现的域名与版本号
 
-背景：
-  - drive-member.quark.cn 用真 Cookie 返回 HTTP 200（认证通过）
-  - 但 /capacity/growth/sign 返回 code=0 + data:{}
-  - 需要找出能查询「今日是否已签到 / 签到记录」的接口
+已知结论（前几轮实测）：
+  ✓ drive-member.quark.cn 用真 Cookie 认证通过（200）
+  ✗ /1/clouddrive/capacity/growth/{info,sign} 全部返回空壳 data:{}
+     —— 试过 5 种 body 变体、2 个域名，无一例外，判定为废弃接口
+  ✓ /1/clouddrive/member 有完整数据（总容量、签到累计 sign_reward）
 
-用法：
-  py -3 quark_state_probe.py --cookie "完整Cookie"
-  py -3 quark_state_probe.py --cookie "..." --sign   # 额外尝试签到变体
+新线索（来自 App 抓包）：
+  - member-club.quark.cn        （App 实际连接，路径未知）
+  - dw-data-channel.quark.cn    （数据通道）
+  - App 版本 ver=9.6.1.3110
+  - flag=67108864
+
+本脚本测试这些新域名的各种路径，并加入真实 App UA。
 """
 import argparse
 import gzip
@@ -20,36 +25,60 @@ import sys
 import time
 import urllib.error
 import urllib.request
-import zlib
+
+APP_VER = "9.6.1.3110"
+
+# 真实夸克 App UA（带版本号，用于绕过 WAF）
+APP_UA = ("Mozilla/5.0 (Linux; Android 13; M2101K6G Build/TKQ1.220829.002; wv) "
+          "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 "
+          "Mobile Safari/537.36 quark/%s" % APP_VER)
 
 QS = "?pr=ucpro&fr=pc&uc_param_str="
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36")
+QS_APP = "?pr=ucpro&fr=android&uc_param_str="
 
-# 候选查询接口：找签到状态 / 记录 / 任务
-QUERY_PATHS = [
-    # growth 相关
-    "/1/clouddrive/capacity/growth/info",
-    "/1/clouddrive/capacity/growth/sign/info",
-    "/1/clouddrive/capacity/growth/sign/record",
-    "/1/clouddrive/capacity/growth/sign/list",
-    "/1/clouddrive/capacity/growth/record",
-    "/1/clouddrive/capacity/growth/list",
-    "/1/clouddrive/capacity/growth/task",
-    "/1/clouddrive/capacity/growth/config",
-    "/1/clouddrive/capacity/growth/status",
-    # member 相关
-    "/1/clouddrive/member",
-    "/1/clouddrive/member/info",
-    "/1/clouddrive/member/capacity",
-    "/1/clouddrive/member/sign",
-    # 活动相关
-    "/1/clouddrive/activity/growth/info",
-    "/1/clouddrive/activity/sign",
-    "/1/clouddrive/reward/list",
+# 候选：(域名, 路径, 方法, body)
+CANDIDATES = [
+    # ---- member-club（抓包新发现）----
+    ("member-club", "https://member-club.quark.cn/", "GET", None),
+    ("member-club", "https://member-club.quark.cn/growth/sign" + QS, "POST", {"sign_cyclic": "True"}),
+    ("member-club", "https://member-club.quark.cn/growth/signin" + QS, "POST", {"sign_cyclic": "True"}),
+    ("member-club", "https://member-club.quark.cn/1/clouddrive/capacity/growth/sign" + QS,
+     "POST", {"sign_cyclic": "True"}),
+    ("member-club", "https://member-club.quark.cn/api/growth/signin", "POST", {"sign_cyclic": "True"}),
+    ("member-club", "https://member-club.quark.cn/sign/signin", "POST", {"sign_cyclic": "True"}),
+
+    # ---- act 域名 /api/ 路径（H5 活动页常用）----
+    ("act", "https://act.quark.cn/api/growth/signin", "POST", {"sign_cyclic": "True"}),
+    ("act", "https://act.quark.cn/api/signin", "POST", {}),
+    ("act", "https://act.quark.cn/api/activity/sign", "POST", {}),
+
+    # ---- pan /api/ 路径 ----
+    ("pan", "https://pan.quark.cn/api/growth/signin", "POST", {"sign_cyclic": "True"}),
+    ("pan", "https://pan.quark.cn/api/growth/info", "GET", None),
+
+    # ---- drive-member /growth 短路径（不带 /1/clouddrive）----
+    ("drive-member", "https://drive-member.quark.cn/growth/signin" + QS, "POST",
+     {"sign_cyclic": "True"}),
+    ("drive-member", "https://drive-member.quark.cn/growth/info" + QS, "GET", None),
+    ("drive-member", "https://drive-member.quark.cn/capacity/growth/sign" + QS, "POST",
+     {"sign_cyclic": "True"}),
+
+    # ---- drive-member App 渠道参数 ----
+    ("drive-member", "https://drive-member.quark.cn/1/clouddrive/capacity/growth/sign" + QS_APP,
+     "POST", {"sign_cyclic": "True"}),
+    ("drive-member", "https://drive-member.quark.cn/1/clouddrive/capacity/growth/info" + QS_APP,
+     "GET", None),
+
+    # ---- 签到记录/明细（换个思路：读历史记录）----
+    ("drive-member", "https://drive-member.quark.cn/1/clouddrive/capacity/growth/award/list" + QS,
+     "GET", None),
+    ("drive-member", "https://drive-member.quark.cn/1/clouddrive/capacity/growth/sign/history" + QS,
+     "GET", None),
+    ("drive-member", "https://drive-member.quark.cn/1/clouddrive/reward/growth/list" + QS,
+     "GET", None),
+    ("drive-member", "https://drive-member.quark.cn/1/clouddrive/growth/sign" + QS,
+     "POST", {"sign_cyclic": "True"}),
 ]
-
-HOSTS = ["drive-member.quark.cn", "drive-m.quark.cn"]
 
 
 def extract_csrf(cookie):
@@ -57,20 +86,26 @@ def extract_csrf(cookie):
     return m.group(1) if m else ""
 
 
-def do(method, url, cookie, body=None, timeout=20):
-    headers = {
+def build_headers(cookie, ua):
+    h = {
         "Cookie": cookie,
-        "User-Agent": UA,
+        "User-Agent": ua,
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "zh-CN,zh;q=0.9",
         "Accept-Encoding": "gzip, deflate",
         "Connection": "keep-alive",
         "Content-Type": "application/json",
         "Referer": "https://pan.quark.cn/",
+        "Origin": "https://pan.quark.cn",
     }
     tok = extract_csrf(cookie)
     if tok:
-        headers["X-CSRF-TOKEN"] = tok
+        h["X-CSRF-TOKEN"] = tok
+    return h
+
+
+def do(method, url, cookie, body=None, ua=APP_UA, timeout=25):
+    headers = build_headers(cookie, ua)
     data = json.dumps(body).encode() if body is not None else None
     t0 = time.time()
     try:
@@ -91,10 +126,9 @@ def do(method, url, cookie, body=None, timeout=20):
         except Exception:
             pass
     try:
-        obj = json.loads(raw.decode("utf-8", "replace"))
-        return code, obj, time.time() - t0
+        return code, json.loads(raw.decode("utf-8", "replace")), time.time() - t0
     except Exception:
-        return code, raw.decode("utf-8", "replace")[:150], time.time() - t0
+        return code, raw.decode("utf-8", "replace")[:200], time.time() - t0
 
 
 def verdict(code, obj):
@@ -106,77 +140,61 @@ def verdict(code, obj):
         return "404不存在"
     if code == 405:
         return "405方法不对"
+    if code == 403:
+        return "403拒绝"
     if not isinstance(obj, dict):
         t = str(obj)
         if t.lstrip().lower().startswith(("<", "<!")):
             return "HTML拦截"
-        return "非JSON"
+        return "非JSON: " + t[:60]
     msg = str(obj.get("message") or obj.get("msg") or "")
     d = obj.get("data")
     if "require login" in msg.lower():
         return "401未登录"
     if isinstance(d, dict) and d:
-        return "★有数据★ keys=%s" % list(d.keys())[:10]
+        return "★有数据★ " + str(list(d.keys())[:8])
     if isinstance(d, list) and d:
-        return "★列表★ %d 条" % len(d)
+        return "★列表★ %d条" % len(d)
     if obj.get("code") in (0, 200):
         return "空壳200"
-    return "code=%s %s" % (obj.get("code"), msg[:30])
+    return "code=%s %s" % (obj.get("code"), msg[:40])
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cookie", required=True)
-    ap.add_argument("--sign", action="store_true", help="额外测试签到变体")
     args = ap.parse_args()
     cookie = args.cookie.strip()
 
-    print("=" * 78)
-    print("夸克签到状态接口探测   ctoken=%s" % (extract_csrf(cookie)[:8] or "缺失!"))
-    print("=" * 78)
+    print("=" * 80)
+    print("夸克签到接口探测 v4    ctoken=%s   AppVer=%s" % (
+        extract_csrf(cookie)[:8] or "缺失!", APP_VER))
+    print("=" * 80)
 
     hits = []
-    for host in HOSTS:
-        print("\n########## %s ##########" % host)
-        for path in QUERY_PATHS:
-            url = "https://%s%s%s" % (host, path, QS)
-            code, obj, cost = do("GET", url, cookie)
-            v = verdict(code, obj)
-            flag = "  <<<" if "★" in v else ""
-            print("  %-52s %-4s %.1fs %s%s" % (path, code, cost, v, flag))
-            if "★" in v:
-                hits.append((host, path, obj))
+    for name, url, method, body in CANDIDATES:
+        code, obj, cost = do(method, url, cookie, body)
+        v = verdict(code, obj)
+        flag = "  <<<<" if "★" in v else ""
+        short = url.replace("https://", "")[:62]
+        print("\n[%s] %s %s" % (name, method, short))
+        print("    %-4s %.2fs %s%s" % (code, cost, v, flag))
+        if "★" in v or (isinstance(obj, dict) and obj.get("code") not in (0, 200, None)):
+            print("    %s" % json.dumps(obj, ensure_ascii=False)[:300])
+        if "★" in v:
+            hits.append((name, method, url, obj))
 
-    # 签到变体测试
-    if args.sign:
-        print("\n########## 签到变体 ##########")
-        sign_path = "/1/clouddrive/capacity/growth/sign"
-        variants = [
-            ("sign_cyclic=True 字符串", {"sign_cyclic": "True"}),
-            ("sign_cyclic=true 布尔", {"sign_cyclic": True}),
-            ("sign_cyclic=1", {"sign_cyclic": 1}),
-            ("空对象 {}", {}),
-            ("带 activity_id", {"sign_cyclic": "True", "activity_id": ""}),
-        ]
-        for host in HOSTS:
-            for name, body in variants:
-                url = "https://%s%s%s" % (host, sign_path, QS)
-                code, obj, cost = do("POST", url, cookie, body)
-                v = verdict(code, obj)
-                print("  %-14s %-24s %-4s %.1fs %s" % (host.split(".")[0], name, code, cost, v))
-                if "★" in v:
-                    print("        %s" % json.dumps(obj, ensure_ascii=False)[:400])
-
-    print("\n" + "=" * 78)
-    print("结论：")
+    print("\n" + "=" * 80)
+    print("结论")
+    print("=" * 80)
     if hits:
         print("找到 %d 个有数据的接口：" % len(hits))
-        for h, p, o in hits:
-            print("  ★ %s%s" % (h, p))
-            print("    %s" % json.dumps(o, ensure_ascii=False)[:300])
+        for n, m, u, o in hits:
+            print("  ★ %s %s" % (m, u))
+            print("    %s" % json.dumps(o, ensure_ascii=False)[:400])
     else:
-        print("没有接口返回业务数据。")
-        print("说明：签到状态需要未签到状态下才能获取，或接口需要 App 私有签名参数。")
+        print("无新接口返回业务数据。")
+        print("结合前几轮结论：growth/* 系列已废弃，签到接口需 App 私有签名。")
     return 0
 
 
