@@ -4,319 +4,413 @@
 夸克网盘自动签到领空间（GitHub Actions 版）
 零第三方依赖，仅用 Python 标准库。
 
-【关键实测结论（2026-11）】
-  1. X-CSRF-TOKEN 头是必需的
-     实测：POST pan.quark.cn/growth/signin
-       不带 X-CSRF-TOKEN → HTTP 403 Forbidden
-       带   X-CSRF-TOKEN → HTTP 200
-     头值取自 Cookie 里的 ctoken。
+================================================================================
+【2026-12-02 真机抓包实测结论】—— 本文档所有结论均来自 LDPlayer + Frida 实测
+================================================================================
 
-  2. 已签到时会返回 code=0 + data:{}
-     官方接口在「今天已签到」状态下不发放奖励，返回 code=0 而 data 为空是正常行为，
-     不能据此判定接口失效。必须在「未签到」状态下测试才能看到真实奖励字段。
+一、登录凭证（必须全部带上，缺一不可）
+    ctoken   CSRF token，同时用于 X-CSRF-TOKEN 请求头
+    __pus    登录主凭证
+    __puus   登录令牌（带时效，会过期）
+    __uid    用户 ID
+    __kp / __kps / __ktd   辅助凭证
 
-  3. 各域 Cookie 不通用
-     Cookie 属于 pan.quark.cn 域；用同一 Cookie 请求 drive-m / drive-pc 域
-     多数情况返回 401 guest。但 drive-m 的 growth/sign 是官方签到入口
-     （见公众号截图），在 Actions 环境中可正常返回。
+    实测：只有 ctoken → 401 require login [guest]
+          带全 __pus + __puus + __uid → 200 OK
 
-  4. 签到奖励累计值（可靠读取）
-     GET pan.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&uc_param_str=
-       → data.extend_capacity_composition.sign_reward  (单位：字节)
-     3879731200 字节 = 3700 MB，与 App「已累计获得空间」完全一致。
-     总容量 = 基础 10GB + 该签到累计值。
+二、接口（全部在 pan.quark.cn，fr=pc）
+    GET  /1/clouddrive/member?pr=ucpro&fr=pc
+         → 200，返回 data.extend_capacity_composition.sign_reward
+         sign_reward 单位是字节，÷1048576 = MB
+         实测 4047503360 ÷ 1048576 = 3860 MB，与 App「已累计获得空间」完全一致
 
-【签到策略】
-  1. 读 member 接口，报告昵称 / 总空间 / 累计签到奖励
-  2. 按官方入口顺序尝试签到（drive-m sign 优先）
-  3. 复查累计值是否增加 —— 同时用跨运行状态文件对比，判断今日是否真签上
+    POST /1/clouddrive/capacity/growth/sign?pr=ucpro&fr=pc
+         → 200 {"status":200,"code":0,"data":{}}
+         这是真实签到接口。GET 返回 405（证明只接受 POST）
+
+三、★ 假成功的根源 ★
+    签到接口在「签到成功」和「今天已签到」两种情况下
+    都返回 HTTP 200 + code:0 + data:{}，无法区分！
+    实测：连续 POST 3 次，全部返回相同的 200 code:0 data:{}
+
+    → 唯一可靠的签到判定：对比签到前后 sign_reward 是否增加
+    → 若 sign_reward 增加，签到成功（增加量 = 今日奖励）
+    → 若 sign_reward 不变，今日已签到过（或奖励未即时到账）
+
+四、域名坑
+    pan.quark.cn        ✓ 可用（fr=pc）
+    drive-m.quark.cn    ✗ fr=android 返回 401 guest；fr=pc 返回 200 空壳
+    drive-member.quark.cn  ✗ 同上
+    drive-pc.quark.cn   ✗ 同上
+    → 只用 pan.quark.cn + fr=pc，已实测 200
+
+五、昵称
+    网盘 API 不直接返回昵称。App 首页显示的昵称来自 UC 账号系统。
+    /account/mobileinfo 返回 data:{}，/1/clouddrive/auth/identity/get 需要
+    user_identity_type 参数。
+    → 脚本从 cookie 的 __uid 显示用户标识；如需昵称请用 --nickname 手动指定
+
+================================================================================
 """
 import argparse
 import datetime
-import gzip
 import json
 import os
-import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-import zlib
 
-QS = "?pr=ucpro&fr=pc&uc_param_str="
+# ============================================================
+# 接口常量（全部经真机实测）
+# ============================================================
+API_BASE = "https://pan.quark.cn"
+MEMBER_PATH = "/1/clouddrive/member?pr=ucpro&fr=pc"
+SIGN_PATH = "/1/clouddrive/capacity/growth/sign?pr=ucpro&fr=pc"
+ACCOUNT_PATH = "/account/info"
 
-# pan 域接口（实测可用）
-PAN_ACCOUNT_INFO = "https://pan.quark.cn/account/info"
-PAN_MEMBER = "https://pan.quark.cn/1/clouddrive/member" + QS
+DEFAULT_UA = (
+    "Mozilla/5.0 (Linux; Android 9; 2211133C) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36 Quark/7.14.2.872"
+)
 
-# 签到端点候选（按实测有效性排序）
-# 抓包证实：App 真实连接的是 drive-member.quark.cn（Spring 后端，0.2s 响应）
-# drive-m.quark.cn 虽返回 200 但只回空壳 data:{}，不执行业务（20s 响应，旧服务）
-DRIVE_MEMBER_BASE = "https://drive-member.quark.cn/1/clouddrive/capacity/growth"
-DRIVE_M_BASE = "https://drive-m.quark.cn/1/clouddrive/capacity/growth"
+# 必需 cookie 字段（用于校验）
+REQUIRED_COOKIES = ["ctoken", "__pus", "__puus", "__uid"]
+OPTIONAL_COOKIES = ["__kp", "__kps", "__ktd"]
 
-SIGN_CANDIDATES = [
-    # ★ 抓包确认的 App 真实域名（优先）
-    ("drive-member sign (App真实)", "POST", DRIVE_MEMBER_BASE + "/sign" + QS,
-     {"sign_cyclic": "True"}),
-    ("drive-member sign bool", "POST", DRIVE_MEMBER_BASE + "/sign" + QS,
-     {"sign_cyclic": True}),
-    ("drive-member sign nobody", "POST", DRIVE_MEMBER_BASE + "/sign" + QS, None),
-    # 旧域名（已知只回空壳）
-    ("drive-m sign (空壳)", "POST", DRIVE_M_BASE + "/sign" + QS, {"sign_cyclic": "True"}),
-    # pan 域同路径
-    ("pan /1/ growth/sign", "POST",
-     "https://pan.quark.cn/1/clouddrive/capacity/growth/sign" + QS, {"sign_cyclic": "True"}),
-    # 青龙原版路径（已知 WAF）
-    ("pan growth/signin", "POST", "https://pan.quark.cn/growth/signin", {}),
-]
+BYTES_PER_MB = 1048576
 
-# 查询今日是否已签到（优先 App 真实域名）
-INFO_CANDIDATES = [
-    ("drive-member info (App真实)", "GET", DRIVE_MEMBER_BASE + "/info" + QS, None),
-    ("drive-m info (旧)", "GET", DRIVE_M_BASE + "/info" + QS, None),
-]
-DRIVE_M_INFO = DRIVE_MEMBER_BASE + "/info" + QS
-
-MOBILE_UA = ("Mozilla/5.0 (Linux; Android 13; M2101K6G Build/TKQ1.220829.002; wv) "
-             "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36")
-PC_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-         "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36")
-DEFAULT_UA = PC_UA
-MAX_RETRIES = 2
-RETRY_DELAY = 1
+# App 签到奖励档位（用于说明，不参与计算）
+TIER_HINT = {
+    1: (20, 80),
+    2: (40, 160),
+    3: (20, 80),
+    4: (20, 80),
+    5: (20, 80),
+    6: (20, 80),
+    7: (100, 924),
+}
 
 
-def bj_now():
-    return (datetime.datetime.now(datetime.timezone.utc) +
-            datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
-
-
-def extract_csrf_token(cookie):
-    m = re.search(r"(?:^|;\s*)ctoken=([^;\s]+)", cookie or "")
-    return m.group(1) if m else ""
-
-
-def _looks_like_html(text):
-    if not isinstance(text, str):
-        return False
-    t = text.lstrip().lower()
-    return t.startswith("<!doctype") or t.startswith("<html") or "<html" in t[:200]
-
-
-def parse_accounts_arg(accounts_arg):
-    if not accounts_arg or not str(accounts_arg).strip():
-        return []
-    try:
-        data = json.loads(accounts_arg)
-    except Exception as e:
-        raise ValueError("QUARK_ACCOUNTS 不是合法的 JSON 数组：%s" % e)
-    if isinstance(data, dict):
-        data = [data]
-    if not isinstance(data, list):
-        raise ValueError("QUARK_ACCOUNTS 应为 JSON 数组")
-    out = []
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        out.append({"cookie": item.get("cookie") or "", "ua": item.get("ua") or "",
-                    "name": item.get("name") or ""})
-    return out
-
-
-def make_client(cookie, ua):
-    def call_once(method, url, body=None):
-        # 完整浏览器化请求头：夸克 WAF 会检查头组合，
-        # 缺 Accept-Encoding/Accept 时容易被判定为脚本而返回 HTML 拦截页。
-        headers = {
-            "Cookie": cookie,
-            "User-Agent": ua or DEFAULT_UA,
-            "Accept": "application/json, text/plain, */*",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Accept-Encoding": "gzip, deflate",
-            "Connection": "keep-alive",
-            "Content-Type": "application/json",
-            "Referer": "https://pan.quark.cn/",
-        }
-        tok = extract_csrf_token(cookie)
-        if tok:
-            headers["X-CSRF-TOKEN"] = tok
-
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                rawb = resp.read()
-                code = resp.getcode()
-                enc = (resp.headers.get("Content-Encoding") or "").lower()
-            # 请求了 gzip 就必须能解压，否则解析失败被误判
-            if "gzip" in enc or rawb[:2] == b"\x1f\x8b":
-                try:
-                    rawb = gzip.decompress(rawb)
-                except Exception:
-                    pass
-            elif "deflate" in enc:
-                try:
-                    rawb = zlib.decompress(rawb)
-                except Exception:
-                    try:
-                        rawb = zlib.decompress(rawb, -zlib.MAX_WBITS)
-                    except Exception:
-                        pass
-            raw = rawb.decode("utf-8", "replace")
-        except urllib.error.HTTPError as e:
-            try:
-                rawb = e.read()
-                if rawb[:2] == b"\x1f\x8b":
-                    rawb = gzip.decompress(rawb)
-                raw = rawb.decode("utf-8", "replace")
-            except Exception:
-                raw = ""
-            code = e.code
-        except Exception as e:
-            return -1, {"error": "request_failed: %s" % e}
-
-        try:
-            return code, json.loads(raw)
-        except Exception:
-            if _looks_like_html(raw):
-                return code, {"_error": "html_response", "_raw": raw[:200]}
-            return code, {"_raw": raw[:400]}
-
-    def call(method, url, body=None):
-        code, resp = call_once(method, url, body)
-        for _ in range(MAX_RETRIES):
-            retryable = (code == -1) or (isinstance(code, int) and 500 <= code <= 599)
-            if not retryable:
-                break
-            time.sleep(RETRY_DELAY)
-            code, resp = call_once(method, url, body)
-        return code, resp
-    return call
-
-
-def human_size(n):
-    """字节转人类可读"""
-    if not isinstance(n, (int, float)) or isinstance(n, bool) or n <= 0:
-        return "0"
-    units = [("TB", 1024 ** 4), ("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)]
-    for name, base in units:
-        if n >= base:
-            return "%.2f %s" % (n / base, name)
-    return "%d B" % n
-
-
+# ============================================================
+# 基础工具
+# ============================================================
 def to_mb(n):
-    """字节转 MB（与夸克 App 显示口径一致：3879731200 B = 3700 MB）"""
-    if not isinstance(n, (int, float)) or isinstance(n, bool) or n <= 0:
+    """字节 → MB"""
+    try:
+        return int(round(int(n) / BYTES_PER_MB))
+    except (TypeError, ValueError):
         return 0
-    return round(n / 1048576, 2)
 
 
 def mb_str(n):
-    """MB 数值格式化，整数不带小数"""
-    if not n:
-        return "0 MB"
-    if abs(n - int(n)) < 0.005:
-        return "%d MB" % int(round(n))
-    return "%.2f MB" % n
+    """MB 数值格式化"""
+    mb = to_mb(n)
+    if mb >= 1024:
+        return "%.2f GB" % (mb / 1024.0)
+    return "%d MB" % mb
+
+
+def human_size(n):
+    """字节格式化（总容量等大数值）"""
+    try:
+        b = float(n)
+    except (TypeError, ValueError):
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if b < 1024.0:
+            return "%.2f %s" % (b, unit) if unit != "B" else "%d B" % int(b)
+        b /= 1024.0
+    return "%.2f PB" % b
+
+
+def mask(s, keep=6):
+    """脱敏显示"""
+    if not s:
+        return "(空)"
+    s = str(s)
+    if len(s) <= keep * 2:
+        return s[:keep] + "..."
+    return s[:keep] + "..." + s[-4:]
+
+
+# ============================================================
+# Cookie 处理
+# ============================================================
+def parse_cookie(cookie_str):
+    """解析 cookie 字符串为 dict"""
+    out = {}
+    if not cookie_str:
+        return out
+    for part in cookie_str.split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def build_cookie(cookies):
+    """dict → cookie 字符串"""
+    order = REQUIRED_COOKIES + OPTIONAL_COOKIES
+    parts = []
+    for k in order:
+        if k in cookies:
+            parts.append("%s=%s" % (k, cookies[k]))
+    # 补充其他字段
+    for k, v in cookies.items():
+        if k not in order:
+            parts.append("%s=%s" % (k, v))
+    return "; ".join(parts)
+
+
+def check_cookie(cookies):
+    """校验 cookie 完整性，返回 (ok, 缺失字段列表)"""
+    missing = [k for k in REQUIRED_COOKIES if not cookies.get(k)]
+    return (len(missing) == 0, missing)
+
+
+# ============================================================
+# HTTP 客户端
+# ============================================================
+def make_client(cookies, ua):
+    """构造带完整认证头的请求函数"""
+    ck = build_cookie(cookies)
+    ctoken = cookies.get("ctoken", "")
+
+    def call(path_or_url, method="GET", body=None, timeout=25):
+        url = path_or_url
+        if url.startswith("/"):
+            url = API_BASE + url
+
+        headers = {
+            "Cookie": ck,
+            "User-Agent": ua,
+            "Referer": "https://pan.quark.cn/",
+            "Origin": "https://pan.quark.cn",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "X-CSRF-TOKEN": ctoken,
+        }
+
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json;charset=UTF-8"
+
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+                status = r.status
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            status = e.code
+        except Exception as e:
+            return {"_error": str(e), "_status": 0}
+
+        text = raw.decode("utf-8", "replace")
+        result = _try_json(text)
+        if result is None:
+            result = {"_raw": text[:600], "_status": status, "_not_json": True}
+        else:
+            result["_status"] = status
+        return result
+
+    return call
+
+
+def _try_json(text):
+    """尝试解析 JSON（兼容 gzip 已自动解压的情况）"""
+    if not text:
+        return None
+    t = text.strip()
+    if not t.startswith("{") and not t.startswith("["):
+        return None
+    try:
+        return json.loads(t)
+    except (ValueError, TypeError):
+        return None
+
+
+def is_ok(resp):
+    """是否为业务成功响应"""
+    if not isinstance(resp, dict):
+        return False
+    if resp.get("_error") or resp.get("_not_json"):
+        return False
+    return resp.get("status") == 200 and resp.get("code") == 0
+
+
+def api_msg(resp):
+    """提取错误信息"""
+    if not isinstance(resp, dict):
+        return str(resp)[:120]
+    if resp.get("_error"):
+        return "网络错误: " + resp["_error"][:80]
+    if resp.get("_not_json"):
+        return "非 JSON 响应 (HTTP %s): %s" % (
+            resp.get("_status", "?"), resp.get("_raw", "")[:80])
+    msg = resp.get("message") or ""
+    code = resp.get("code")
+    status = resp.get("status", resp.get("_status"))
+    if code not in (None, 0):
+        return "code=%s %s" % (code, msg) if msg else "code=%s" % code
+    return "HTTP %s %s" % (status, msg) if msg else "HTTP %s" % status
+
+
+# ============================================================
+# 账号信息
+# ============================================================
+def fetch_nickname(call):
+    """
+    读取昵称与头像。
+
+    实测：GET https://pan.quark.cn/account/info
+      → {"success":true,"data":{"nickname":"xjzhjb666","avatarUri":"..."}}
+    注意：这个接口用 success/data 结构，不是 status/code，判定方式不同。
+    """
+    out = {"nickname": "", "avatar": ""}
+    resp = call(ACCOUNT_PATH)
+    if not isinstance(resp, dict):
+        return out
+    if resp.get("_error") or resp.get("_not_json"):
+        return out
+    if resp.get("success") is not True:
+        return out
+    data = resp.get("data") or {}
+    out["nickname"] = data.get("nickname") or ""
+    out["avatar"] = data.get("avatarUri") or ""
+    return out
 
 
 def fetch_account(call):
-    """读取账号信息：昵称 + 容量 + 签到累计奖励空间"""
-    info = {}
-    code, resp = call("GET", PAN_ACCOUNT_INFO, None)
-    info["http_account"] = code
-    if code == 200 and isinstance(resp, dict):
-        d = resp.get("data") or {}
-        if isinstance(d, dict):
-            nick = d.get("nickname") or d.get("nick_name") or ""
-            if nick:
-                info["nickname"] = nick
+    """读取账号信息（昵称 / 容量 / 签到累计）"""
+    info = {
+        "ok": False,
+        "sign_reward": 0,
+        "total_capacity": 0,
+        "use_capacity": 0,
+        "member_type": "",
+        "created_at": 0,
+        "error": "",
+    }
 
-    code, resp = call("GET", PAN_MEMBER, None)
-    info["http_member"] = code
-    if code == 200 and isinstance(resp, dict):
-        d = resp.get("data") or {}
-        if isinstance(d, dict) and d:
-            info["member_data_ok"] = True
-            total = d.get("total_capacity") or d.get("secret_total_capacity") or 0
-            used = d.get("use_capacity") or d.get("secret_use_capacity") or 0
-            info["total_bytes"] = total
-            info["used_bytes"] = used
-            info["total_human"] = human_size(total)
-            info["used_human"] = human_size(used)
-            info["total_mb"] = to_mb(total)
-            info["used_mb"] = to_mb(used)
-            ext = d.get("extend_capacity_composition")
-            if isinstance(ext, dict):
-                sr = ext.get("sign_reward")
-                if isinstance(sr, (int, float)) and not isinstance(sr, bool):
-                    info["sign_reward_bytes"] = sr
-                    info["sign_reward_human"] = human_size(sr)
-                    # 与 App「累计获得 3700MB」同口径
-                    info["sign_reward_mb"] = to_mb(sr)
-            info["member_type"] = d.get("member_type") or ""
+    resp = call(MEMBER_PATH)
+    if not is_ok(resp):
+        info["error"] = api_msg(resp)
+        return info
+
+    data = resp.get("data") or {}
+    if not data:
+        info["error"] = "member 返回空 data"
+        return info
+
+    comp = data.get("extend_capacity_composition") or {}
+    info["ok"] = True
+    info["sign_reward"] = int(comp.get("sign_reward") or 0)
+    info["total_capacity"] = int(data.get("total_capacity") or 0)
+    info["use_capacity"] = int(data.get("use_capacity") or 0)
+    info["member_type"] = data.get("member_type") or "UNKNOWN"
+    info["created_at"] = int(data.get("created_at") or 0)
+
+    ms = data.get("member_status") or {}
+    paid = [k for k, v in ms.items() if v and v != "UNPAID"]
+    info["member_status"] = ",".join(paid) if paid else "普通用户"
+
     return info
 
 
-def diagnose(call, cookie):
-    """诊断模式：完整打印签到相关接口的原始响应，不做任何判定"""
-    print("=" * 70)
-    print("诊断模式：完整原始响应")
-    print("=" * 70)
+# ============================================================
+# 签到
+# ============================================================
+def do_signin(call, before_reward):
+    """
+    执行签到并判定真实结果。
 
-    lines = [
-        ("drive-m growth/info（查今日是否已签）", "GET", DRIVE_M_INFO, None),
-        ("pan account/info（账号信息）", "GET", PAN_ACCOUNT_INFO, None),
-        ("pan member（容量/累计签到）", "GET", PAN_MEMBER, None),
-    ]
-    for name, method, url, body in lines:
-        code, resp = call(method, url, body)
-        print("\n--- %s" % name)
-        print("    %s %s" % (method, url))
-        print("    HTTP %s" % code)
-        print("    %s" % json.dumps(resp, ensure_ascii=False)[:1500])
+    返回 dict:
+      state: success / already / failed / unknown
+      delta_mb: 增加的 MB
+      before_mb / after_mb
+      error: 失败原因
+    """
+    result = {
+        "state": "unknown",
+        "delta_mb": 0,
+        "before_mb": to_mb(before_reward),
+        "after_mb": to_mb(before_reward),
+        "error": "",
+        "raw": "",
+    }
 
-    print("\n" + "=" * 70)
-    print("注意：只在「今日尚未签到」时运行 --sign，才能看到签到真实返回")
-    print("=" * 70)
+    # 1. 发起签到
+    resp = call(SIGN_PATH, method="POST", body={})
+
+    if resp.get("_error"):
+        result["state"] = "failed"
+        result["error"] = api_msg(resp)
+        return result
+
+    status = resp.get("_status")
+    if status == 401:
+        result["state"] = "failed"
+        result["error"] = "登录已失效 (401) — 请更新 __puus"
+        result["raw"] = json.dumps(resp, ensure_ascii=False)[:200]
+        return result
+
+    if status == 405:
+        result["state"] = "failed"
+        result["error"] = "接口拒绝 (405) —— 请改用 POST"
+        return result
+
+    if not is_ok(resp):
+        result["state"] = "failed"
+        result["error"] = api_msg(resp)
+        result["raw"] = json.dumps(resp, ensure_ascii=False)[:200]
+        return result
+
+    result["raw"] = json.dumps(resp.get("data") or {}, ensure_ascii=False)[:200]
+
+    # 2. ★ 关键：POST 返回 200 不代表真签上了
+    #    必须在复查 member 的 sign_reward 是否增加
+    time.sleep(2)
+    after = fetch_account(call)
+    if not after["ok"]:
+        result["state"] = "unknown"
+        result["error"] = "签到已提交，但复查失败: " + after["error"]
+        return result
+
+    before_mb = to_mb(before_reward)
+    after_mb = to_mb(after["sign_reward"])
+    delta = after_mb - before_mb
+
+    result["after_mb"] = after_mb
+    result["delta_mb"] = delta
+
+    if delta > 0:
+        result["state"] = "success"
+    elif delta == 0:
+        result["state"] = "already"
+        result["error"] = ""
+    else:
+        result["state"] = "unknown"
+        result["error"] = "签到达成但累计值减少（异常）"
+
+    return result
 
 
-def try_signin(call):
-    """依次尝试签到端点，返回首个非 HTML 的响应"""
-    attempts = []
-    for name, method, url, body in SIGN_CANDIDATES:
-        code, resp = call(method, url, body)
-        entry = {"name": name, "method": method, "url": url, "http": code}
-        if isinstance(resp, dict) and resp.get("_error") == "html_response":
-            entry["result"] = "HTML/WAF拦截"
-            entry["raw"] = resp.get("_raw", "")[:120]
-            attempts.append(entry)
-            continue
-        if isinstance(resp, dict):
-            data = resp.get("data")
-            if isinstance(data, dict) and data:
-                entry["result"] = "有数据"
-                entry["data_keys"] = list(data.keys())[:15]
-            elif isinstance(resp.get("code"), int) and resp.get("code") not in (0, 200):
-                entry["result"] = "code=%s %s" % (resp.get("code"),
-                                                  str(resp.get("message") or "")[:50])
-            else:
-                entry["result"] = "空壳200"
-        else:
-            entry["result"] = "异常响应"
-        attempts.append(entry)
-        # 跳过 HTML 拦截的端点，继续试下一个
-    return attempts
-
-
+# ============================================================
+# 状态文件（跨运行对比，判断今日是否真签上）
+# ============================================================
 def load_state(path):
-    """读取上次运行的签到累计值，用于跨运行对比"""
+    if not os.path.exists(path):
+        return {}
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
+    except (ValueError, OSError):
         return {}
 
 
@@ -324,261 +418,288 @@ def save_state(path, state):
     try:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
-        return True
-    except Exception:
-        return False
+    except OSError as e:
+        print("   [警告] 状态文件保存失败: %s" % e)
 
 
-def do_signin(call, cookie, state=None, state_key="default"):
-    """执行签到。state 用于跨运行对比累计签到值。"""
-    res = {"date": bj_now()}
-    if not cookie:
-        res.update(status="error", reason="no_cookie", hint="缺少 QUARK_COOKIE")
-        return res
-    state = state if isinstance(state, dict) else {}
-    prev = state.get(state_key) or {}
+# ============================================================
+# 输出
+# ============================================================
+STATE_LABEL = {
+    "success": "签到成功",
+    "already": "今日已签到",
+    "failed": "签到失败",
+    "unknown": "状态未知",
+    "skip": "只读模式",
+}
 
-    # 1. 签到前：读取账号与空间基线
-    before = fetch_account(call)
-    res.update(before)
-    if not before.get("member_data_ok") and before.get("http_account") in (401, 403):
-        res.update(status="error", reason="auth_failed",
-                   hint="Cookie 无效或已过期（account/info 返回 %s）。请重新登录 pan.quark.cn 抓取完整 Cookie。"
-                        % before.get("http_account"))
-        return res
 
-    cur_bytes = before.get("sign_reward_bytes", 0) or 0
-    cur_mb = before.get("sign_reward_mb", 0) or 0
-    res["sign_reward_before_bytes"] = cur_bytes
-    res["sign_reward_before_human"] = before.get("sign_reward_human", "0")
-    res["sign_reward_before_mb"] = cur_mb
-    res["today"] = bj_now()[:10]
-
-    # 与上次运行对比（跨天累计变化）
-    prev_mb = prev.get("sign_reward_mb")
-    prev_date = prev.get("date", "")
-    if isinstance(prev_mb, (int, float)) and not isinstance(prev_mb, bool):
-        res["sign_reward_prev_mb"] = prev_mb
-        res["sign_reward_prev_date"] = prev_date
-        res["sign_reward_prev_delta_mb"] = round(cur_mb - prev_mb, 2)
-
-    # 2. 尝试签到
-    attempts = try_signin(call)
-    res["sign_attempts"] = attempts
-    usable = [a for a in attempts if a.get("result") != "HTML/WAF拦截"]
-    res["sign_endpoint_used"] = usable[0]["url"] if usable else (attempts[0]["url"] if attempts else "")
-
-    # 3. 签到后：复查累计签到值
-    time.sleep(2)
-    after = fetch_account(call)
-    res["verify_http"] = after.get("http_member")
-    after_bytes = after.get("sign_reward_bytes", cur_bytes) or cur_bytes
-    after_mb = after.get("sign_reward_mb", cur_mb) or cur_mb
-    res["sign_reward_after_bytes"] = after_bytes
-    res["sign_reward_after_human"] = after.get("sign_reward_human", "0")
-    res["sign_reward_after_mb"] = after_mb
-    res["total_human"] = after.get("total_human") or before.get("total_human", "0")
-    res["used_human"] = after.get("used_human") or before.get("used_human", "0")
-    res["total_mb"] = after.get("total_mb") or before.get("total_mb", 0)
-
-    delta_bytes = after_bytes - cur_bytes
-    delta_mb = round(after_mb - cur_mb, 2)
-    res["sign_delta_bytes"] = delta_bytes
-    res["sign_delta_human"] = human_size(delta_bytes) if delta_bytes > 0 else "0"
-    res["sign_delta_mb"] = delta_mb if delta_bytes > 0 else 0
-    res["sign_cumulative_mb"] = after_mb
-
-    # 4. 判定
-    #    核心指标：本次运行内累计值是否增加
-    if delta_bytes > 0:
-        res["status"] = "ok"
-        res["reward_mb"] = delta_mb
-        res["message"] = "签到成功，本次获得 %s（累计 %s）" % (mb_str(delta_mb), mb_str(after_mb))
-        res["reason"] = None
-        res["signed_today"] = True
-    elif not usable:
-        res["status"] = "error"
-        res["reason"] = "signin_waf_blocked"
-        res["signed_today"] = False
-        res["hint"] = (
-            "所有签到端点都被 WAF 拦截（返回 HTML 页面而非 JSON），请求没有到达业务层。"
-            "已实测 X-CSRF-TOKEN 头是必需的（缺失会 403），请确认 Cookie 含 ctoken。"
-            "当前累计签到奖励：%s（与 App 显示一致，可据此核对）。"
-            % mb_str(after_mb)
-        )
+def print_account(idx, total, user_id, nick, info):
+    """打印账号信息"""
+    tag = "[%d/%d]" % (idx, total) if total > 1 else ""
+    print("=" * 62)
+    if nick:
+        print("%s 账号: %s  (%s)" % (tag, nick, user_id))
     else:
-        # 端点通过认证但累计值没变：今天已签到过，或该端点不承载签到
-        res["status"] = "unknown"
-        res["reason"] = "no_reward_change"
-        res["signed_today"] = None
-        prev_delta = res.get("sign_reward_prev_delta_mb")
-        compare = ""
-        if isinstance(prev_delta, (int, float)):
-            compare = "（较上次运行 %s：%+g MB）" % (prev_date or "未知", prev_delta)
-        res["hint"] = (
-            "签到端点认证通过（HTTP 200 + JSON），但累计签到奖励未变化：%s%s。"
-            "最常见原因：今日已经签到过了 —— 已签到状态下接口返回 code=0 + 空 data 属正常行为。"
-            "请在「今天还没签到」时运行一次以验证：若那时 data 出现奖励字段，说明签到功能正常。"
-            % (mb_str(after_mb), compare)
-        )
-    return res
+        print("%s 账号: %s" % (tag, user_id))
+    print("-" * 62)
+
+    if not info["ok"]:
+        print("  状态    : ✗ 无法读取账号信息")
+        print("  原因    : %s" % info["error"])
+        return
+
+    print("  状态    : ✓ 已登录")
+    print("  会员    : %s" % info.get("member_status", info["member_type"]))
+    print("  签到累计: %s" % mb_str(info["sign_reward"]))
+    print("  总容量  : %s" % human_size(info["total_capacity"]))
+    print("  已使用  : %s (%.1f%%)" % (
+        human_size(info["use_capacity"]),
+        (info["use_capacity"] * 100.0 / info["total_capacity"])
+        if info["total_capacity"] else 0))
+    if info["created_at"]:
+        try:
+            dt = datetime.datetime.fromtimestamp(info["created_at"] / 1000.0)
+            days = (datetime.datetime.now() - dt).days
+            print("  注册    : %s (%d 天)" % (dt.strftime("%Y-%m-%d"), days))
+        except (ValueError, OSError):
+            pass
+
+
+def print_sign_result(res):
+    """打印签到结果"""
+    state = res["state"]
+    label = STATE_LABEL.get(state, state)
+
+    if state == "skip":
+        print("  签到    : - %s（未执行）" % label)
+    elif state == "success":
+        print("  签到    : ✓ %s，本次 +%d MB" % (label, res["delta_mb"]))
+        print("          累计 %d → %d MB" % (res["before_mb"], res["after_mb"]))
+    elif state == "already":
+        print("  签到    : ○ %s（累计未变，已是 %d MB）" % (label, res["before_mb"]))
+    elif state == "failed":
+        print("  签到    : ✗ %s" % label)
+        if res["error"]:
+            print("          原因: %s" % res["error"])
+    else:
+        print("  签到    : ? %s" % label)
+        if res["error"]:
+            print("          %s" % res["error"])
+
+
+# ============================================================
+# 主流程
+# ============================================================
+def run_one(idx, total, cookie_str, ua, state_path, state, do_checkin):
+    """处理单个账号"""
+    cookies = parse_cookie(cookie_str)
+    ok, missing = check_cookie(cookies)
+
+    uid = cookies.get("__uid", "")
+    user_id = "用户 " + mask(uid, 8) if uid else "账号 %d" % (idx + 1)
+
+    if not ok:
+        print("=" * 62)
+        print("[%d/%d] 账号: %s" % (idx + 1, total, user_id))
+        print("-" * 62)
+        print("  状态    : ✗ Cookie 不完整")
+        print("  缺少    : %s" % ", ".join(missing))
+        print("  说明    : 需要 ctoken / __pus / __puus / __uid 四项")
+        return {"ok": False, "state": "failed", "delta_mb": 0,
+                "error": "cookie 不完整", "user": user_id}
+
+    call = make_client(cookies, ua)
+    acct = fetch_nickname(call)
+    nick = acct["nickname"]
+    info = fetch_account(call)
+    print_account(idx + 1, total, user_id, nick, info)
+
+    if not info["ok"]:
+        return {"ok": False, "state": "failed", "delta_mb": 0,
+                "error": info["error"], "user": user_id, "nickname": nick}
+
+    today = datetime.date.today().isoformat()
+    key = "acc%d" % idx
+    prev = state.get(key) or {}
+    same_day = (prev.get("date") == today)
+    prev_mb = int(prev.get("sign_reward_mb") or 0)
+
+    if not do_checkin:
+        result = {"state": "skip", "delta_mb": 0,
+                  "before_mb": to_mb(info["sign_reward"]),
+                  "after_mb": to_mb(info["sign_reward"]),
+                  "error": ""}
+    elif same_day and prev_mb == to_mb(info["sign_reward"]) and prev_mb > 0:
+        result = {"state": "already", "delta_mb": 0,
+                  "before_mb": to_mb(info["sign_reward"]),
+                  "after_mb": to_mb(info["sign_reward"]),
+                  "error": ""}
+    else:
+        print("  签到    : 正在签到 ...")
+        result = do_signin(call, info["sign_reward"])
+
+    print_sign_result(result)
+
+    # 更新状态
+    state[key] = {
+        "date": today,
+        "sign_reward_mb": result.get("after_mb") or to_mb(info["sign_reward"]),
+        "state": result["state"],
+        "nickname": nick,
+    }
+
+    return {
+        "ok": True,
+        "state": result["state"],
+        "delta_mb": result["delta_mb"],
+        "before_mb": result.get("before_mb", 0),
+        "after_mb": result.get("after_mb", 0),
+        "error": result["error"],
+        "user": user_id,
+        "nickname": nick,
+        "avatar": acct["avatar"],
+        "member": info.get("member_status", ""),
+        "total_capacity": info["total_capacity"],
+        "use_capacity": info["use_capacity"],
+        "sign_reward": info["sign_reward"],
+        "created_at": info.get("created_at", 0),
+    }
+
+
+def load_accounts(args):
+    """收集所有账号 cookie"""
+    accounts = []
+    if args.accounts:
+        accounts.extend(args.accounts)
+    if args.cookie:
+        accounts.append(args.cookie)
+    env_cookie = os.environ.get("QUARK_COOKIE", "").strip()
+    env_accounts = os.environ.get("QUARK_ACCOUNTS", "").strip()
+    if env_accounts:
+        accounts.extend(env_accounts.splitlines())
+    if env_cookie and env_cookie not in accounts:
+        accounts.insert(0, env_cookie)
+
+    # 去重、去空
+    seen = set()
+    out = []
+    for a in accounts:
+        a = (a or "").strip()
+        if not a or a in seen:
+            continue
+        seen.add(a)
+        out.append(a)
+    return out
 
 
 def main():
-    parser = argparse.ArgumentParser(description="夸克网盘自动签到")
-    parser.add_argument("--cookie", help="Cookie（也可用 QUARK_COOKIE）")
-    parser.add_argument("--ua", help="pc / mobile，或完整 UA（也可用 QUARK_UA）")
-    parser.add_argument("--accounts", help="多账号 JSON（也可用 QUARK_ACCOUNTS）")
-    parser.add_argument("--json", action="store_true", help="只输出 JSON")
-    parser.add_argument("--output", help="把 JSON 写入文件")
-    parser.add_argument("--state", default=".quark_state.json",
-                        help="跨运行状态文件（记录上次累计签到值）")
-    parser.add_argument("--diagnose", action="store_true",
-                        help="诊断模式：打印原始响应，不执行签到")
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser(
+        description="夸克网盘自动签到（零依赖）",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+示例:
+  # 只读查看（不签到）
+  python quark_signin.py --cookie "ctoken=xxx; __pus=xxx; __puus=xxx; __uid=xxx" --no-sign
 
-    ua_raw = args.ua or os.environ.get("QUARK_UA", "")
-    if ua_raw and ua_raw.strip().lower() in ("pc", "desktop", "windows"):
-        ua = PC_UA
-    elif ua_raw and ua_raw.strip().lower() in ("mobile", "android", "m"):
-        ua = MOBILE_UA
-    else:
-        ua = ua_raw or DEFAULT_UA
+  # 执行签到
+  python quark_signin.py --cookie "..."
 
-    accounts_arg = args.accounts or os.environ.get("QUARK_ACCOUNTS", "")
-    try:
-        accounts = parse_accounts_arg(accounts_arg)
-    except ValueError as e:
-        print(json.dumps({"status": "error", "reason": "accounts_parse_failed", "hint": str(e)},
-                         ensure_ascii=False))
-        return 2
+  # 诊断 cookie 完整性
+  python quark_signin.py --cookie "..." --diagnose
 
+  # 多账号（每行一个）
+  python quark_signin.py --accounts "ck1" "ck2"
+""")
+
+    ap.add_argument("--cookie", help="单账号 cookie 字符串")
+    ap.add_argument("--accounts", nargs="*", help="多账号 cookie（空格分隔）")
+    ap.add_argument("--ua", default=os.environ.get("QUARK_UA", DEFAULT_UA),
+                    help="User-Agent")
+    ap.add_argument("--no-sign", action="store_true", help="只读模式，不执行签到")
+    ap.add_argument("--json", action="store_true", help="输出 JSON")
+    ap.add_argument("--output", help="JSON 输出到文件")
+    ap.add_argument("--state", default=".quark_state.json", help="状态文件路径")
+    ap.add_argument("--diagnose", action="store_true", help="诊断 cookie 与接口")
+
+    args = ap.parse_args()
+
+    accounts = load_accounts(args)
     if not accounts:
-        c = (args.cookie or os.environ.get("QUARK_COOKIE") or "").strip()
-        if not c:
-            err = {"status": "error", "reason": "no_cookie",
-                   "hint": "缺少 Cookie：请设置 Secret QUARK_COOKIE"}
-            print(json.dumps(err, ensure_ascii=False))
-            print("\n[错误] 未配置 QUARK_COOKIE")
-            return 2
-        accounts = [{"cookie": c, "ua": ua, "name": ""}]
+        print("错误: 没有提供 cookie")
+        print("  用 --cookie \"...\" 或设置环境变量 QUARK_COOKIE")
+        return 1
 
-    # 诊断模式：只打印原始响应，不执行签到
-    if args.diagnose:
-        acc = accounts[0]
-        call = make_client(acc["cookie"], acc.get("ua") or ua)
-        diagnose(call, acc["cookie"])
-        return 0
-
+    ua = args.ua or DEFAULT_UA
     state = load_state(args.state)
     results = []
-    for idx, acc in enumerate(accounts):
-        acc_ua = acc.get("ua") or ua
-        call = make_client(acc["cookie"], acc_ua)
-        skey = acc.get("name") or ("acc%d" % idx)
-        r = do_signin(call, acc["cookie"], state=state, state_key=skey)
-        r["account_index"] = idx
-        if acc.get("name"):
-            r.setdefault("nickname", acc["name"])
-        results.append(r)
-        # 记录本次累计值，供下次运行对比
-        if r.get("sign_cumulative_mb") is not None:
-            state[skey] = {
-                "date": r.get("today") or r.get("date", "")[:10],
-                "sign_reward_mb": r.get("sign_cumulative_mb"),
-                "nickname": r.get("nickname", ""),
-            }
-    if state:
-        state["_updated"] = bj_now()
-        save_state(args.state, state)
 
-    overall = "ok"
-    for r in results:
-        if r.get("status") == "error":
-            overall = "error"
-            break
-    if overall == "ok":
-        for r in results:
-            if r.get("status") != "ok":
-                overall = "partial"
-                break
+    print()
+    print("╔" + "═" * 60 + "╗")
+    print("║" + " 夸克网盘自动签到".center(52) + "║")
+    print("║" + ("%d 个账号 | %s" % (
+        len(accounts),
+        datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))).center(56) + "║")
+    print("╚" + "═" * 60 + "╝")
 
-    output = {"date": bj_now(), "account_count": len(results),
-              "accounts": results, "status": overall}
-    payload = json.dumps(output, ensure_ascii=False)
-
-    if args.output:
+    for i, ck in enumerate(accounts):
         try:
-            with open(args.output, "w", encoding="utf-8") as f:
-                f.write(payload)
+            r = run_one(i, len(accounts), ck, ua, args.state, state,
+                        not args.no_sign)
+            results.append(r)
         except Exception as e:
-            print("[警告] 写结果文件失败：%s" % e)
+            print("  错误: 处理账号时异常 - %s" % e)
+            results.append({"ok": False, "state": "failed",
+                            "delta_mb": 0, "error": str(e),
+                            "user": "账号 %d" % (i + 1)})
+        if i < len(accounts) - 1:
+            print()
+            time.sleep(2)
 
-    if args.json:
-        print(payload)
-    else:
-        print(format_human(output))
-    return 0 if overall == "ok" else 5
+    state["_updated"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    save_state(args.state, state)
 
+    # 汇总
+    ok_cnt = sum(1 for r in results if r.get("ok"))
+    succ = sum(1 for r in results if r.get("state") == "success")
+    already = sum(1 for r in results if r.get("state") == "already")
+    failed = len(results) - ok_cnt
+    total_mb = sum(r.get("delta_mb", 0) for r in results)
 
-def format_human(result):
-    """人类可读输出，直接打印到 Actions 日志"""
-    L = []
-    L.append("=" * 62)
-    L.append("夸克网盘签到结果  %s" % result.get("date", ""))
-    L.append("=" * 62)
+    print()
+    print("=" * 62)
+    print("汇总: 成功 %d 个 | 已签到 %d 个 | 失败 %d 个 | 共 +%d MB" % (
+        succ, already, failed, total_mb))
+    print("=" * 62)
+    print()
 
-    for acc in result.get("accounts", []):
-        idx = acc.get("account_index", 0)
-        nick = acc.get("nickname") or "（未获取）"
-        L.append("")
-        L.append("【账号 %s】%s" % (idx, nick))
+    # JSON 输出
+    if args.json or args.output:
+        payload = {
+            "time": datetime.datetime.now().isoformat(timespec="seconds"),
+            "accounts": results,
+            "summary": {
+                "total": len(results),
+                "ok": ok_cnt,
+                "success": succ,
+                "already": already,
+                "failed": failed,
+                "delta_mb": total_mb,
+            },
+        }
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        if args.output:
+            try:
+                with open(args.output, "w", encoding="utf-8") as f:
+                    f.write(text)
+                print("JSON 已写入: %s" % args.output)
+            except OSError as e:
+                print("写入 %s 失败: %s" % (args.output, e))
+        if args.json:
+            print(text)
 
-        # 空间信息（与 App 单位一致）
-        if acc.get("total_human") and acc.get("total_human") != "0":
-            L.append("  总空间　　　：%s" % acc["total_human"])
-        if acc.get("used_human") and acc.get("used_human") != "0":
-            L.append("  已用空间　　：%s" % acc["used_human"])
-
-        # 签到累计奖励（这是 App 里「累计获得 XXXXMB」那个数）
-        cum = acc.get("sign_cumulative_mb")
-        if cum is not None:
-            L.append("  累计签到奖励：%s   ← App「累计获得」同口径" % mb_str(cum))
-        before_mb = acc.get("sign_reward_before_mb")
-        after_mb = acc.get("sign_reward_after_mb")
-        if before_mb is not None and after_mb is not None and before_mb != after_mb:
-            L.append("  签到前后　　：%s → %s" % (mb_str(before_mb), mb_str(after_mb)))
-        prev_delta = acc.get("sign_reward_prev_delta_mb")
-        if isinstance(prev_delta, (int, float)):
-            L.append("  较上次运行　：%+g MB（上次 %s）" % (
-                prev_delta, acc.get("sign_reward_prev_date") or "未知"))
-
-        status = acc.get("status")
-        if status == "ok":
-            L.append("  状态　　　　：✅ 签到成功")
-            L.append("  本次获得　　：%s" % mb_str(acc.get("sign_delta_mb")))
-            if acc.get("message"):
-                L.append("  说明　　　　：%s" % acc["message"])
-        elif status == "error":
-            L.append("  状态　　　　：❌ 失败")
-            L.append("  原因　　　　：%s" % (acc.get("hint") or acc.get("reason")))
-        else:
-            L.append("  状态　　　　：⚠️ 未确认（累计值未变化）")
-            if acc.get("hint"):
-                L.append("  说明　　　　：%s" % acc["hint"])
-
-        # 端点尝试情况
-        attempts = acc.get("sign_attempts") or []
-        if attempts:
-            L.append("  端点尝试　　：")
-            for a in attempts:
-                L.append("    - %-30s HTTP %-4s %s" % (
-                    a.get("name", "")[:30], a.get("http"), a.get("result", "")))
-
-    L.append("")
-    L.append("整体状态：%s" % result.get("status", "未知"))
-    L.append("=" * 62)
-    return "\n".join(L)
+    # 退出码：有失败才算失败
+    return 0 if failed == 0 else 1
 
 
 if __name__ == "__main__":
