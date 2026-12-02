@@ -6,8 +6,8 @@ on:
     - cron: '15 0 * * *'
   workflow_dispatch:
     inputs:
-      diagnose:
-        description: "诊断模式：打印原始响应，不签到"
+      readonly:
+        description: "只读模式：只看账号信息，不执行签到"
         required: false
         default: "false"
         type: choice
@@ -42,7 +42,7 @@ jobs:
         run: |
           set +e
           EXTRA=""
-          if [ "${{ inputs.diagnose }}" = "true" ]; then EXTRA="--diagnose"; fi
+          if [ "${{ inputs.readonly }}" = "true" ]; then EXTRA="--no-sign"; fi
           PYTHONIOENCODING=utf-8 python -u quark_signin.py --output result.json $EXTRA
           CODE=$?
           echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
@@ -63,65 +63,105 @@ jobs:
               print(f"> 读取结果失败：{e}")
               sys.exit(0)
 
-          def acct_line(acc):
+          STATE_ICON = {
+              "success": "✅",
+              "already": "○",
+              "failed": "❌",
+              "unknown": "⚠️",
+              "skip": "－",
+          }
+          STATE_TEXT = {
+              "success": "签到成功",
+              "already": "今日已签到",
+              "failed": "签到失败",
+              "unknown": "状态未知",
+              "skip": "只读模式",
+          }
+
+          def acct_block(acc):
               lines = []
-              idx = acc.get("account_index", "?")
-              nickname = acc.get("nickname", "")
-              status = acc.get("status")
-              lines.append(f"### 账号 {idx}" + (f"（{nickname}）" if nickname else ""))
+              user = acc.get("user", "账号")
+              nick = acc.get("nickname", "")
+              title = f"{nick}（{user}）" if nick else user
+              st = acc.get("state", "unknown")
+              icon = STATE_ICON.get(st, "?")
+              text = STATE_TEXT.get(st, st)
+              lines.append(f"### {title}")
+              lines.append("")
 
-              # 账号与空间信息始终显示
+              # 账号容量信息
               bits = []
-              if acc.get("total_human") and acc.get("total_human") != "0":
-                  bits.append(f"总空间 {acc.get('total_human')}")
-              if acc.get("used_human") and acc.get("used_human") != "0":
-                  bits.append(f"已用 {acc.get('used_human')}")
+              total = acc.get("total_capacity") or 0
+              used = acc.get("use_capacity") or 0
+              if total:
+                  bits.append(f"总空间 {total/1073741824:.2f} GB")
+              if used:
+                  bits.append(f"已用 {used/1073741824:.2f} GB")
+              member = acc.get("member", "")
+              if member:
+                  bits.append(member)
               if bits:
-                  lines.append("- " + "，".join(bits))
-              lines.append(f"- 签到奖励空间：{acc.get('sign_reward_before_human','0')} "
-                           f"→ {acc.get('sign_reward_after_human','0')}")
+                  lines.append("- " + " ｜ ".join(bits))
 
-              if status == "ok":
-                  lines.append(f"✅ **签到成功**，本次获得 {acc.get('sign_delta_human','0')}")
-                  if acc.get("message"):
-                      lines.append(f"- {acc.get('message')}")
-              elif status == "error":
-                  lines.append("❌ **签到失败**")
-                  lines.append(f"- 原因：{acc.get('hint') or acc.get('reason')}")
+              # 签到累计
+              sr = acc.get("sign_reward") or 0
+              if sr:
+                  lines.append(f"- 签到累计空间：**{sr/1048576:.0f} MB**")
+
+              # 签到结果
+              if st == "success":
+                  lines.append(f"- {icon} **{text}**，本次 +{acc.get('delta_mb', 0)} MB"
+                               f"（{acc.get('before_mb', 0)} → {acc.get('after_mb', 0)} MB）")
+              elif st == "already":
+                  lines.append(f"- {icon} **{text}**（累计未变，仍是 {acc.get('before_mb', 0)} MB）")
+              elif st == "failed":
+                  lines.append(f"- {icon} **{text}**")
+                  if acc.get("error"):
+                      lines.append(f"  - 原因：{acc['error']}")
+              elif st == "skip":
+                  lines.append(f"- {icon} {text}（未执行签到）")
               else:
-                  lines.append(f"⚠️ **状态未确认**（{acc.get('reason','')}）")
-                  if acc.get("hint"):
-                      lines.append(f"- {acc.get('hint')}")
-
-              attempts = acc.get("sign_attempts") or []
-              if attempts:
-                  lines.append("")
-                  lines.append("| 端点 | HTTP | 结果 |")
-                  lines.append("|---|---|---|")
-                  for a in attempts:
-                      lines.append(f"| {a.get('name','')} | {a.get('http','')} | {a.get('result','')} |")
+                  lines.append(f"- {icon} **{text}**")
+                  if acc.get("error"):
+                      lines.append(f"  - {acc['error']}")
               return lines
 
           print("## 夸克网盘签到结果")
           print()
+          print(f"**执行时间**：{d.get('time', '')}")
+          print()
+
+          summary = d.get("summary") or {}
           accounts = d.get("accounts") or []
+
           if accounts:
-              print(f"共检测到 {d.get('account_count', len(accounts))} 个账号，逐个签到：")
-              print()
               for acc in accounts:
-                  for line in acct_line(acc):
+                  for line in acct_block(acc):
                       print(line)
                   print()
           else:
-              for line in acct_line(d):
-                  print(line)
+              print("> 没有账号数据")
               print()
 
-          print("整体状态：", d.get("status", "未知"))
+          # 汇总表
+          print("### 汇总")
+          print()
+          print("| 项目 | 数量 |")
+          print("|---|---|")
+          print(f"| 账号总数 | {summary.get('total', 0)} |")
+          print(f"| 签到成功 | {summary.get('success', 0)} |")
+          print(f"| 今日已签到 | {summary.get('already', 0)} |")
+          print(f"| 签到失败 | {summary.get('failed', 0)} |")
+          print(f"| 本次共获空间 | {summary.get('delta_mb', 0)} MB |")
+          print()
+
+          print("<details><summary>完整 JSON</summary>")
           print()
           print('```json')
           print(json.dumps(d, ensure_ascii=False, indent=2))
           print('```')
+          print()
+          print("</details>")
           PY
 
       - name: Push result to WeChat
@@ -138,39 +178,57 @@ jobs:
               d = {}
           accounts = d.get("accounts") or []
 
-          def acct_line(acc):
-              nickname = acc.get("nickname", "")
-              status = acc.get("status")
-              space = ""
-              if acc.get("total_human") and acc.get("total_human") != "0":
-                  space = f"（总 {acc.get('total_human')}，已用 {acc.get('used_human','0')}）"
-              who = f"（{nickname}）" if nickname else ""
-              reward_line = (f"签到奖励 {acc.get('sign_reward_before_human','0')} "
-                             f"→ {acc.get('sign_reward_after_human','0')}")
-              if status == "ok":
-                  return f"✅ 签到成功{who}{space}：本次获得 {acc.get('sign_delta_human','0')}；{reward_line}"
-              if status == "error":
-                  if acc.get("reason") == "no_cookie":
-                      return "❌ 签到失败：缺少 Cookie"
-                  if acc.get("reason") == "auth_failed":
-                      return f"❌ 签到失败{who}：Cookie 已失效"
-                  return f"❌ 签到失败{who}：{acc.get('hint') or acc.get('reason')}"
-              return f"⚠️ 未确认{who}{space}：{acc.get('reason','')}；{reward_line}"
+          ICON = {"success": "✅", "already": "○", "failed": "❌",
+                  "unknown": "⚠️", "skip": "－"}
+          TEXT = {"success": "签到成功", "already": "今日已签到",
+                  "failed": "签到失败", "unknown": "状态未知", "skip": "只读"}
 
-          date = d.get("date", "")
-          overall = d.get("status", "未知")
-          lines = [f"夸克网盘签到 — {date}", f"整体状态：{overall}", ""]
-          if accounts:
-              for acc in accounts:
-                  idx = acc.get("account_index", "?")
-                  lines.append(f"【账号 {idx}】")
-                  lines.append(acct_line(acc))
-                  lines.append("")
-          else:
-              lines.append(acct_line(d))
+          def one_line(acc):
+              user = acc.get("user", "账号")
+              nick = acc.get("nickname", "")
+              who = nick if nick else user
+              st = acc.get("state", "unknown")
+              icon = ICON.get(st, "?")
+              text = TEXT.get(st, st)
+              parts = []
+
+              if st == "success":
+                  parts.append(f"{icon} {who} {text} +{acc.get('delta_mb',0)}MB")
+              elif st == "already":
+                  parts.append(f"{icon} {who} {text}")
+              elif st == "failed":
+                  parts.append(f"{icon} {who} {text}")
+                  if acc.get("error"):
+                      parts.append(f"  {acc['error']}")
+              else:
+                  parts.append(f"{icon} {who} {text}")
+
+              sr = acc.get("sign_reward") or 0
+              total = acc.get("total_capacity") or 0
+              info = []
+              if sr:
+                  info.append(f"签到累计 {sr/1048576:.0f}MB")
+              if total:
+                  info.append(f"总空间 {total/1073741824:.1f}GB")
+              if info:
+                  parts.append("（" + "｜".join(info) + "）")
+              return "".join(parts)
+
+          summary = d.get("summary") or {}
+          lines = ["## 夸克网盘签到", ""]
+          for acc in accounts:
+              lines.append(one_line(acc))
+          if not accounts:
+              lines.append("> 没有账号数据")
+          lines.append("")
+          lines.append(f"成功 {summary.get('success',0)} ｜ "
+                       f"已签 {summary.get('already',0)} ｜ "
+                       f"失败 {summary.get('failed',0)} ｜ "
+                       f"共 +{summary.get('delta_mb',0)}MB")
 
           msg = "\n".join(lines)
           print("## 微信推送预览")
+          print()
           print("```")
           print(msg)
           print("```")
@@ -186,16 +244,17 @@ jobs:
                   url = f"https://sctapi.ftqq.com/{sendkey}.send"
                   body = urllib.parse.urlencode({"title": "夸克网盘签到", "desp": msg}).encode()
                   code, resp = http_post(url, body, "application/x-www-form-urlencoded")
-                  print(f"> Server酱推送状态：{code} {resp[:200]}")
+                  print(f"> Server酱推送：{code} {resp[:150]}")
               except Exception as e:
                   print(f"> Server酱推送失败：{e}")
 
           webhook = os.environ.get("WECHAT_WEBHOOK", "").strip()
           if webhook:
               try:
-                  payload = json.dumps({"msgtype": "markdown", "markdown": {"content": msg}}).encode()
+                  payload = json.dumps({"msgtype": "markdown",
+                                        "markdown": {"content": msg}}).encode()
                   code, resp = http_post(webhook, payload, "application/json")
-                  print(f"> 企业微信推送状态：{code} {resp[:200]}")
+                  print(f"> 企业微信推送：{code} {resp[:150]}")
               except Exception as e:
                   print(f"> 企业微信推送失败：{e}")
 
