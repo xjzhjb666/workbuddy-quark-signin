@@ -67,6 +67,7 @@ jobs:
               "success": "✅",
               "already": "○",
               "failed": "❌",
+              "noop": "❌",
               "unknown": "⚠️",
               "skip": "－",
           }
@@ -74,6 +75,7 @@ jobs:
               "success": "签到成功",
               "already": "今日已签到",
               "failed": "签到失败",
+              "noop": "接口无响应（未签到）",
               "unknown": "状态未知",
               "skip": "只读模式",
           }
@@ -108,12 +110,28 @@ jobs:
               if sr:
                   lines.append(f"- 签到累计空间：**{sr/1048576:.0f} MB**")
 
+              # 连签进度
+              prog = acc.get("progress") or 0
+              if prog:
+                  lines.append(f"- 连签进度：**第 {prog}/7 天**" +
+                               ("（今天是第 7 天，奖励最大）" if prog == 7 else ""))
+
               # 签到结果
               if st == "success":
                   lines.append(f"- {icon} **{text}**，本次 +{acc.get('delta_mb', 0)} MB"
                                f"（{acc.get('before_mb', 0)} → {acc.get('after_mb', 0)} MB）")
               elif st == "already":
-                  lines.append(f"- {icon} **{text}**（累计未变，仍是 {acc.get('before_mb', 0)} MB）")
+                  rec = acc.get("record") or {}
+                  extra = ""
+                  if rec.get("last_date"):
+                      extra = f"，上次签到 {rec['last_date']}"
+                  lines.append(f"- {icon} **{text}**（累计 {acc.get('before_mb', 0)} MB 未变{extra}）")
+              elif st == "noop":
+                  lines.append(f"- {icon} **{text}**，累计仍为 {acc.get('before_mb', 0)} MB")
+                  lines.append("  - ⚠️ 接口返回空壳 `data:{}`，签到未执行，**空间未到账**")
+                  lines.append("  - 建议：打开夸克 App → 我的 → 签到领空间，手工签到一次")
+                  if acc.get("error"):
+                      lines.append(f"  - 详情：{acc['error']}")
               elif st == "failed":
                   lines.append(f"- {icon} **{text}**")
                   if acc.get("error"):
@@ -151,9 +169,17 @@ jobs:
           print(f"| 账号总数 | {summary.get('total', 0)} |")
           print(f"| 签到成功 | {summary.get('success', 0)} |")
           print(f"| 今日已签到 | {summary.get('already', 0)} |")
+          if summary.get("noop"):
+              print(f"| 接口空壳（未签到） | {summary.get('noop', 0)} |")
           print(f"| 签到失败 | {summary.get('failed', 0)} |")
           print(f"| 本次共获空间 | {summary.get('delta_mb', 0)} MB |")
           print()
+
+          if summary.get("noop"):
+              print("> ⚠️ **签到接口返回空壳，空间未到账。**")
+              print("> 这不是 cookie 问题 —— 同一份 cookie 能正常读昵称和容量。")
+              print("> 请打开夸克 App → 我的 → 签到领空间，手工签到一次。")
+              print()
 
           print("<details><summary>完整 JSON</summary>")
           print()
@@ -179,9 +205,10 @@ jobs:
           accounts = d.get("accounts") or []
 
           ICON = {"success": "✅", "already": "○", "failed": "❌",
-                  "unknown": "⚠️", "skip": "－"}
+                  "noop": "❌", "unknown": "⚠️", "skip": "－"}
           TEXT = {"success": "签到成功", "already": "今日已签到",
-                  "failed": "签到失败", "unknown": "状态未知", "skip": "只读"}
+                  "failed": "签到失败", "noop": "接口无响应",
+                  "unknown": "状态未知", "skip": "只读"}
 
           def one_line(acc):
               user = acc.get("user", "账号")
@@ -196,6 +223,9 @@ jobs:
                   parts.append(f"{icon} {who} {text} +{acc.get('delta_mb',0)}MB")
               elif st == "already":
                   parts.append(f"{icon} {who} {text}")
+              elif st == "noop":
+                  parts.append(f"{icon} {who} {text}（空间未到账）")
+                  parts.append("\n  ⚠️ 签到接口返回空壳，请在夸克 App 手工签到")
               elif st == "failed":
                   parts.append(f"{icon} {who} {text}")
                   if acc.get("error"):
