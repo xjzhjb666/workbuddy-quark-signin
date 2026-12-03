@@ -70,14 +70,45 @@ MEMBER_PATH = "/1/clouddrive/member?pr=ucpro&fr=pc"
 SIGN_PATH = "/1/clouddrive/capacity/growth/sign?pr=ucpro&fr=pc"
 ACCOUNT_PATH = "/account/info"
 
+# ★ 2026-12-03 真机抓包发现（雷电模拟器9 + 夸克 App「每日签到 领空间」）：
+#   签到页 HTML: https://b.quark.cn/apps/EEV2eKN50/routes/qkspace2026
+#   bundle 配置: host=https://drive-m.quark.cn  WPK_BID=ue3cyg2i-p91ldug9
+#
+#   三个接口（全部 POST/GET 到 drive-m.quark.cn 或 pan.quark.cn 均可）：
+#     /1/clouddrive/capacity/growth/sign           签到（POST）
+#     /1/clouddrive/capacity/growth/reward_record  签到记录（POST）★ 判断状态用这个
+#     /1/clouddrive/capacity/growth/info           容量信息（返回空壳，无用）
+#
+#   ★ 关键结论：
+#     - sign 接口在「已签到」和「刚签到」时都返回 200 + data:{}，无法区分
+#     - reward_record 返回真实签到历史，含 sign_progress / reward_cap / sign_time
+#     - 所以判断今天签没签，必须用 reward_record，不是 sign 的返回值
+RECORD_PATH = "/1/clouddrive/capacity/growth/reward_record?pr=ucpro&fr=pc"
+
+# 签到活动页配置（用于构造 Referer，部分接口校验）
+SIGN_ACT_REFERER = "https://b.quark.cn/apps/EEV2eKN50/routes/qkspace2026"
+SIGN_WPK_BID = "ue3cyg2i-p91ldug9"
+UC_PARAM_STR = "dsdnfrpfbivesscpgimibtbmnijblauputogpintnwktprchmt"
+
+# 连签周期：7 天一循环，第 7 天奖励 100MB
+SIGN_CYCLE = 7
+
 DEFAULT_UA = (
     "Mozilla/5.0 (Linux; Android 9; 2211133C) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36 Quark/7.14.2.872"
 )
 
-# 必需 cookie 字段（用于校验）
-REQUIRED_COOKIES = ["ctoken", "__pus", "__puus", "__uid"]
+# 必需 cookie 字段
+# 实测（2026-12-02）：只有 __pus 是真正必需的
+#   去掉 __pus → 401 require login [guest]
+#   去掉 ctoken/__puus/__uid/__kp/__kps/__ktd 任意一项 → 仍然 200 OK
+# 但建议全部带上，防止夸克后续收紧策略
+MUST_COOKIES = ["__pus"]
+RECOMMEND_COOKIES = ["ctoken", "__puus", "__uid"]
 OPTIONAL_COOKIES = ["__kp", "__kps", "__ktd"]
+
+# 兼容旧代码引用
+REQUIRED_COOKIES = MUST_COOKIES + RECOMMEND_COOKIES
 
 BYTES_PER_MB = 1048576
 
@@ -154,7 +185,7 @@ def parse_cookie(cookie_str):
 
 def build_cookie(cookies):
     """dict → cookie 字符串"""
-    order = REQUIRED_COOKIES + OPTIONAL_COOKIES
+    order = MUST_COOKIES + RECOMMEND_COOKIES + OPTIONAL_COOKIES
     parts = []
     for k in order:
         if k in cookies:
@@ -167,9 +198,17 @@ def build_cookie(cookies):
 
 
 def check_cookie(cookies):
-    """校验 cookie 完整性，返回 (ok, 缺失字段列表)"""
-    missing = [k for k in REQUIRED_COOKIES if not cookies.get(k)]
-    return (len(missing) == 0, missing)
+    """
+    校验 cookie 完整性。
+
+    返回 (ok, missing_must, missing_recommend)
+      ok            —— 必需字段是否齐全
+      missing_must  —— 缺少的必需字段（致命）
+      missing_recommend —— 缺少的建议字段（仅提示）
+    """
+    missing_must = [k for k in MUST_COOKIES if not cookies.get(k)]
+    missing_rec = [k for k in RECOMMEND_COOKIES if not cookies.get(k)]
+    return (len(missing_must) == 0, missing_must, missing_rec)
 
 
 # ============================================================
@@ -323,6 +362,84 @@ def fetch_account(call):
     return info
 
 
+def fetch_sign_record(call):
+    """
+    读取签到记录（★ 这是判断签到状态的正确方式）
+
+    实测返回（2026-12-03 真机）：
+      POST /1/clouddrive/capacity/growth/reward_record?pr=ucpro&fr=pc
+      {
+        "status": 200, "code": 0,
+        "data": {"records": [
+          {"sign_time": 1796301859000,   # 毫秒时间戳
+           "sign_target": 7,             # 连签周期（7天）
+           "sign_progress": 3,           # 本次是周期第几天
+           "reward_cap": 20971520,       # 奖励字节 = 20MB
+           "member_type": "NORMAL",
+           "pos": 1796301859000}
+        ]}
+      }
+
+    返回 dict:
+      ok: 是否成功读取
+      records: 原始记录列表
+      today_signed: 今天是否已签到
+      progress: 当前连签进度（第几天）
+      last_time: 最后一次签到时间（毫秒）
+      last_reward: 最后一次奖励字节
+      error
+    """
+    out = {
+        "ok": False,
+        "records": [],
+        "today_signed": False,
+        "progress": 0,
+        "last_time": 0,
+        "last_reward": 0,
+        "error": "",
+    }
+
+    # 该接口只接受 POST
+    resp = call(RECORD_PATH, method="POST", body={})
+    if not is_ok(resp):
+        out["error"] = api_msg(resp)
+        return out
+
+    data = resp.get("data") or {}
+    records = data.get("records") or []
+    if not isinstance(records, list):
+        out["error"] = "records 格式异常"
+        return out
+
+    out["ok"] = True
+    out["records"] = records
+    if not records:
+        return out
+
+    # 按 sign_time 倒序，取最新一条
+    def ts(r):
+        try:
+            return int(r.get("sign_time") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    latest = max(records, key=ts)
+    out["last_time"] = ts(latest)
+    out["progress"] = int(latest.get("sign_progress") or 0)
+    out["last_reward"] = int(latest.get("reward_cap") or 0)
+
+    # 判断今天是否签到：比较本地日期
+    if out["last_time"]:
+        try:
+            d = datetime.datetime.fromtimestamp(out["last_time"] / 1000.0)
+            out["today_signed"] = (d.date() == datetime.date.today())
+            out["last_date"] = d.strftime("%Y-%m-%d %H:%M:%S")
+        except (ValueError, OSError, OverflowError):
+            pass
+
+    return out
+
+
 # ============================================================
 # 签到
 # ============================================================
@@ -331,10 +448,23 @@ def do_signin(call, before_reward):
     执行签到并判定真实结果。
 
     返回 dict:
-      state: success / already / failed / unknown
+      state: success / already / failed / unknown / noop
       delta_mb: 增加的 MB
       before_mb / after_mb
       error: 失败原因
+      progress: 连签第几天
+      record: 签到记录详情
+
+    ★ 实测结论（2026-12-03，雷电模拟器9 真机抓包）：
+      1. 签到页 https://b.quark.cn/apps/EEV2eKN50/routes/qkspace2026
+         bundle 配置 host=drive-m.quark.cn，但 pan.quark.cn 同样可用
+      2. /capacity/growth/sign 在「已签到」和「刚签到」时都返回 200 + data:{}
+         → 空壳是正常行为，不代表失败
+      3. 真正的状态来源是 POST /capacity/growth/reward_record
+         → 返回 records[]，含 sign_time / sign_progress / reward_cap
+      4. 交付验证：2026-12-03 手工签到后
+         sign_reward 4047503360 → 4068474880（+20MB），
+         reward_record 出现 sign_progress=3, reward_cap=20971520
     """
     result = {
         "state": "unknown",
@@ -343,7 +473,22 @@ def do_signin(call, before_reward):
         "after_mb": to_mb(before_reward),
         "error": "",
         "raw": "",
+        "shell": False,      # 是否遇到空壳响应
+        "progress": 0,
+        "record": {},
     }
+
+    # 0. 先查一次签到记录，看今天是否已签
+    rec_before = fetch_sign_record(call)
+    if rec_before["ok"] and rec_before["today_signed"]:
+        result["state"] = "already"
+        result["progress"] = rec_before["progress"]
+        result["record"] = {
+            "last_date": rec_before.get("last_date", ""),
+            "progress": rec_before["progress"],
+            "reward_mb": to_mb(rec_before["last_reward"]),
+        }
+        return result
 
     # 1. 发起签到
     resp = call(SIGN_PATH, method="POST", body={})
@@ -356,7 +501,7 @@ def do_signin(call, before_reward):
     status = resp.get("_status")
     if status == 401:
         result["state"] = "failed"
-        result["error"] = "登录已失效 (401) — 请更新 __puus"
+        result["error"] = "登录已失效 (401) — 请重新抓取 cookie"
         result["raw"] = json.dumps(resp, ensure_ascii=False)[:200]
         return result
 
@@ -371,33 +516,55 @@ def do_signin(call, before_reward):
         result["raw"] = json.dumps(resp, ensure_ascii=False)[:200]
         return result
 
-    result["raw"] = json.dumps(resp.get("data") or {}, ensure_ascii=False)[:200]
+    data = resp.get("data") or {}
+    result["raw"] = json.dumps(data, ensure_ascii=False)[:300]
+    # 空壳是正常的（已签到/刚签到都这样），仅作记录
+    result["shell"] = (not isinstance(data, dict)) or (len(data) == 0)
 
-    # 2. ★ 关键：POST 返回 200 不代表真签上了
-    #    必须在复查 member 的 sign_reward 是否增加
+    # 2. ★ 复查签到记录（这是判断成功的关键，不是 sign_reward）
     time.sleep(2)
-    after = fetch_account(call)
-    if not after["ok"]:
-        result["state"] = "unknown"
-        result["error"] = "签到已提交，但复查失败: " + after["error"]
+    rec = fetch_sign_record(call)
+
+    if rec["ok"] and rec["today_signed"]:
+        result["state"] = "success"
+        result["progress"] = rec["progress"]
+        result["record"] = {
+            "last_date": rec.get("last_date", ""),
+            "progress": rec["progress"],
+            "reward_mb": to_mb(rec["last_reward"]),
+        }
+        result["delta_mb"] = to_mb(rec["last_reward"])
+        # 同时刷新容量，供输出用
+        after = fetch_account(call)
+        if after["ok"]:
+            result["after_mb"] = to_mb(after["sign_reward"])
+            # 实际增量以 sign_reward 差值为准（可能含任务奖励）
+            result["delta_mb"] = result["after_mb"] - result["before_mb"]
+        else:
+            result["after_mb"] = result["before_mb"] + to_mb(rec["last_reward"])
         return result
 
-    before_mb = to_mb(before_reward)
-    after_mb = to_mb(after["sign_reward"])
-    delta = after_mb - before_mb
-
-    result["after_mb"] = after_mb
-    result["delta_mb"] = delta
-
-    if delta > 0:
-        result["state"] = "success"
-    elif delta == 0:
-        result["state"] = "already"
-        result["error"] = ""
-    else:
+    # 3. 记录里没有今天的签到 → 失败
+    if not rec["ok"]:
         result["state"] = "unknown"
-        result["error"] = "签到达成但累计值减少（异常）"
+        result["error"] = "签到已提交，但查询记录失败: " + rec["error"]
+        return result
 
+    after = fetch_account(call)
+    if after["ok"]:
+        result["after_mb"] = to_mb(after["sign_reward"])
+        result["delta_mb"] = result["after_mb"] - result["before_mb"]
+
+    if result["delta_mb"] > 0:
+        # sign_reward 增加了，视为成功
+        result["state"] = "success"
+        return result
+
+    result["state"] = "noop"
+    result["error"] = (
+        "签到接口返回 200，但记录里没有今天的签到，累计空间未变。"
+        "可能：接口未真正执行 / 账号当天已通过其他端签到"
+    )
     return result
 
 
@@ -430,6 +597,7 @@ STATE_LABEL = {
     "already": "今日已签到",
     "failed": "签到失败",
     "unknown": "状态未知",
+    "noop": "接口无响应（未签到）",
     "skip": "只读模式",
 }
 
@@ -470,14 +638,27 @@ def print_sign_result(res):
     """打印签到结果"""
     state = res["state"]
     label = STATE_LABEL.get(state, state)
+    prog = res.get("progress") or 0
+    prog_str = ""
+    if prog:
+        prog_str = "（连签第 %d/%d 天）" % (prog, SIGN_CYCLE)
 
     if state == "skip":
         print("  签到    : - %s（未执行）" % label)
     elif state == "success":
-        print("  签到    : ✓ %s，本次 +%d MB" % (label, res["delta_mb"]))
+        print("  签到    : ✓ %s，本次 +%d MB%s" % (label, res["delta_mb"], prog_str))
         print("          累计 %d → %d MB" % (res["before_mb"], res["after_mb"]))
     elif state == "already":
-        print("  签到    : ○ %s（累计未变，已是 %d MB）" % (label, res["before_mb"]))
+        print("  签到    : ○ %s%s" % (label, prog_str))
+        rec = res.get("record") or {}
+        if rec.get("last_date"):
+            print("          上次签到: %s" % rec["last_date"])
+        print("          累计 %d MB（未变）" % res["before_mb"])
+    elif state == "noop":
+        print("  签到    : ✗ %s" % label)
+        print("          累计仍为 %d MB，未增加" % res["before_mb"])
+        if res["error"]:
+            print("          原因: %s" % res["error"])
     elif state == "failed":
         print("  签到    : ✗ %s" % label)
         if res["error"]:
@@ -494,7 +675,7 @@ def print_sign_result(res):
 def run_one(idx, total, cookie_str, ua, state_path, state, do_checkin):
     """处理单个账号"""
     cookies = parse_cookie(cookie_str)
-    ok, missing = check_cookie(cookies)
+    ok, miss_must, miss_rec = check_cookie(cookies)
 
     uid = cookies.get("__uid", "")
     user_id = "用户 " + mask(uid, 8) if uid else "账号 %d" % (idx + 1)
@@ -504,16 +685,19 @@ def run_one(idx, total, cookie_str, ua, state_path, state, do_checkin):
         print("[%d/%d] 账号: %s" % (idx + 1, total, user_id))
         print("-" * 62)
         print("  状态    : ✗ Cookie 不完整")
-        print("  缺少    : %s" % ", ".join(missing))
-        print("  说明    : 需要 ctoken / __pus / __puus / __uid 四项")
+        print("  缺少    : %s" % ", ".join(miss_must))
+        print("  说明    : __pus 是登录主凭证，必须有它")
         return {"ok": False, "state": "failed", "delta_mb": 0,
-                "error": "cookie 不完整", "user": user_id}
+                "error": "cookie 缺少 " + ", ".join(miss_must), "user": user_id}
 
     call = make_client(cookies, ua)
     acct = fetch_nickname(call)
     nick = acct["nickname"]
     info = fetch_account(call)
     print_account(idx + 1, total, user_id, nick, info)
+
+    if miss_rec:
+        print("  提示    : 缺少建议字段 %s（不致命，但建议补全）" % ", ".join(miss_rec))
 
     if not info["ok"]:
         return {"ok": False, "state": "failed", "delta_mb": 0,
@@ -524,17 +708,21 @@ def run_one(idx, total, cookie_str, ua, state_path, state, do_checkin):
     prev = state.get(key) or {}
     same_day = (prev.get("date") == today)
     prev_mb = int(prev.get("sign_reward_mb") or 0)
+    prev_state = prev.get("state") or ""
 
     if not do_checkin:
         result = {"state": "skip", "delta_mb": 0,
                   "before_mb": to_mb(info["sign_reward"]),
                   "after_mb": to_mb(info["sign_reward"]),
-                  "error": ""}
-    elif same_day and prev_mb == to_mb(info["sign_reward"]) and prev_mb > 0:
+                  "error": "", "progress": 0}
+    elif (same_day and prev_state in ("success", "already")
+          and prev_mb == to_mb(info["sign_reward"]) and prev_mb > 0):
+        # 上次今天确实签成功过，且累计值没变 → 跳过接口
+        # ★ 注意：noop / failed / unknown 不能跳过，否则会永远误报
         result = {"state": "already", "delta_mb": 0,
                   "before_mb": to_mb(info["sign_reward"]),
                   "after_mb": to_mb(info["sign_reward"]),
-                  "error": ""}
+                  "error": "", "progress": int(prev.get("progress") or 0)}
     else:
         print("  签到    : 正在签到 ...")
         result = do_signin(call, info["sign_reward"])
@@ -547,6 +735,7 @@ def run_one(idx, total, cookie_str, ua, state_path, state, do_checkin):
         "sign_reward_mb": result.get("after_mb") or to_mb(info["sign_reward"]),
         "state": result["state"],
         "nickname": nick,
+        "progress": result.get("progress", 0),
     }
 
     return {
@@ -556,6 +745,8 @@ def run_one(idx, total, cookie_str, ua, state_path, state, do_checkin):
         "before_mb": result.get("before_mb", 0),
         "after_mb": result.get("after_mb", 0),
         "error": result["error"],
+        "progress": result.get("progress", 0),
+        "record": result.get("record", {}),
         "user": user_id,
         "nickname": nick,
         "avatar": acct["avatar"],
@@ -568,18 +759,29 @@ def run_one(idx, total, cookie_str, ua, state_path, state, do_checkin):
 
 
 def load_accounts(args):
-    """收集所有账号 cookie"""
-    accounts = []
+    """
+    收集所有账号 cookie。
+
+    兼容三种 QUARK_ACCOUNTS 格式：
+      1. 裸 cookie 字符串，一行一个账号（推荐）
+      2. JSON 数组 [{"cookie": "...", "ua": "..."}, ...]（旧版扩展导出）
+      3. JSON 对象 {"accounts": [...]}
+    """
+    raw_items = []
     if args.accounts:
-        accounts.extend(args.accounts)
+        raw_items.extend(args.accounts)
     if args.cookie:
-        accounts.append(args.cookie)
-    env_cookie = os.environ.get("QUARK_COOKIE", "").strip()
+        raw_items.append(args.cookie)
     env_accounts = os.environ.get("QUARK_ACCOUNTS", "").strip()
     if env_accounts:
-        accounts.extend(env_accounts.splitlines())
-    if env_cookie and env_cookie not in accounts:
-        accounts.insert(0, env_cookie)
+        raw_items.append(env_accounts)
+    env_cookie = os.environ.get("QUARK_COOKIE", "").strip()
+    if env_cookie:
+        raw_items.insert(0, env_cookie)
+
+    accounts = []
+    for item in raw_items:
+        accounts.extend(_expand_account_item(item))
 
     # 去重、去空
     seen = set()
@@ -591,6 +793,83 @@ def load_accounts(args):
         seen.add(a)
         out.append(a)
     return out
+
+
+def _expand_account_item(item):
+    """
+    把单个输入项展开成 cookie 字符串列表。
+    识别 JSON 数组/对象（含多行 JSONL），否则当作裸 cookie。
+    """
+    if not item:
+        return []
+    s = item.strip()
+    if not s:
+        return []
+
+    # ---- JSON 格式 ----
+    if s.startswith("[") or s.startswith("{"):
+        # 1) 整体作为单个 JSON 解析
+        data = None
+        try:
+            data = json.loads(s)
+        except ValueError:
+            data = None
+        if data is not None:
+            out = []
+            _collect_cookies(data, out)
+            if out:
+                return out
+            return []  # JSON 合法但没有 cookie 字段，忽略
+
+        # 2) 多行 JSONL：逐行解析
+        out = []
+        parsed_any = False
+        for line in s.splitlines():
+            line = line.strip()
+            if not line or not (line.startswith("[") or line.startswith("{")):
+                continue
+            try:
+                one = json.loads(line)
+            except ValueError:
+                continue
+            parsed_any = True
+            _collect_cookies(one, out)
+        if parsed_any:
+            return out
+
+        # 3) JSON 非法 —— 如果里面有 "=" 号，仍当作裸 cookie 尝试
+        if "=" not in s:
+            return []
+
+    # ---- 裸 cookie：按行拆（一个账号一行）----
+    out = []
+    for ln in s.splitlines():
+        ln = ln.strip()
+        if ln and "=" in ln:
+            out.append(ln)
+    return out
+
+
+def _collect_cookies(data, out):
+    """递归从 JSON 结构里提取 cookie 字符串"""
+    if isinstance(data, str):
+        s = data.strip()
+        if "=" in s:  # 形如 "a=b; c=d"
+            out.append(s)
+    elif isinstance(data, list):
+        for x in data:
+            _collect_cookies(x, out)
+    elif isinstance(data, dict):
+        for key in ("cookie", "cookie_string", "COOKIE", "Cookie", "ck"):
+            v = data.get(key)
+            if isinstance(v, str) and v.strip():
+                out.append(v.strip())
+                return
+        for key in ("accounts", "list", "items"):
+            v = data.get(key)
+            if isinstance(v, (list, dict)):
+                _collect_cookies(v, out)
+                return
 
 
 def main():
@@ -663,13 +942,21 @@ def main():
     ok_cnt = sum(1 for r in results if r.get("ok"))
     succ = sum(1 for r in results if r.get("state") == "success")
     already = sum(1 for r in results if r.get("state") == "already")
-    failed = len(results) - ok_cnt
+    # noop（接口空壳、没签上）也算失败，不能算成功
+    noop = sum(1 for r in results if r.get("state") == "noop")
+    hard_fail = sum(1 for r in results if not r.get("ok"))
+    unknown = sum(1 for r in results if r.get("state") == "unknown")
+    failed = hard_fail + noop + unknown
     total_mb = sum(r.get("delta_mb", 0) for r in results)
 
     print()
     print("=" * 62)
     print("汇总: 成功 %d 个 | 已签到 %d 个 | 失败 %d 个 | 共 +%d MB" % (
         succ, already, failed, total_mb))
+    if noop:
+        print("      其中 %d 个账号接口返回空壳（签到未执行）" % noop)
+    if hard_fail:
+        print("      其中 %d 个账号读取/登录失败" % hard_fail)
     print("=" * 62)
     print()
 
@@ -683,6 +970,7 @@ def main():
                 "ok": ok_cnt,
                 "success": succ,
                 "already": already,
+                "noop": noop,
                 "failed": failed,
                 "delta_mb": total_mb,
             },

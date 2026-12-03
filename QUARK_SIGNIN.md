@@ -2,27 +2,151 @@
 
 每天定时签到领永久空间，零第三方依赖，可在 GitHub Actions 云端运行。
 
+---
+
+## ✅ 签到接口已找到（2026-12-03 真机抓包）
+
+在雷电模拟器 9 里用夸克 App 点「每日签到 领空间」轮播图，从 logcat 抓到真实地址：
+
+```
+https://b.quark.cn/apps/EEV2eKN50/routes/qkspace2026?entry=banner
+```
+
+下载页面 bundle 后拿到完整配置：
+
+```js
+host: "https://drive-m.quark.cn"
+WPK_BID: "ue3cyg2i-p91ldug9"
+scene: "cap_page"
+api: {
+  memberInfo: "/1/clouddrive/member",
+  space:      "/1/clouddrive/capacity/growth/info",
+  sign:       "/1/clouddrive/capacity/growth/sign",
+  signRecord: "/1/clouddrive/capacity/growth/reward_record"
+}
+```
+
+### 三个接口的真实行为
+
+| 接口 | 方法 | 返回 | 用途 |
+|---|---|---|---|
+| `capacity/growth/sign` | POST | 恒为 `{"status":200,"code":0,"data":{}}` | 执行签到 |
+| `capacity/growth/reward_record` | **POST** | 真实签到历史 | **判断状态** |
+| `capacity/growth/info` | GET | 恒为空壳 | 无用 |
+
+**关键：`sign` 在「已签到」和「刚签到」时返回完全一样，无法区分。真相在 `reward_record`。**
+
+`reward_record` 返回示例：
+
+```json
+{
+  "data": {"records": [
+    {"sign_time": 1796301859000,
+     "sign_target": 7,
+     "sign_progress": 3,
+     "reward_cap": 20971520,
+     "member_type": "NORMAL"}
+  ]}
+}
+```
+
+- `sign_time` 毫秒时间戳 → 判断是不是今天
+- `sign_progress` 连签第几天（1~7）
+- `reward_cap` 该次奖励字节（20MB = 20971520）
+
+### 端到端验证
+
+2026-12-03 20:44 在模拟器手工签到后：
+
+| 指标 | 签到前 | 签到后 |
+|---|---|---|
+| `sign_reward` | 4047503360 | **4068474880** |
+| 差值 | — | **+20971520 = +20 MB** ✓ |
+| `sign_progress` | 2 | **3** |
+| `reward_cap` | — | 20971520 |
+
+脚本现在读取 `reward_record` 判断状态，输出：
+
+```
+签到    : ○ 今日已签到（连签第 3/7 天）
+        上次签到: 2026-12-03 20:44:19
+        累计 3880 MB（未变）
+```
+
+### 连签奖励规则（实测）
+
+| 第几天 | 普通用户奖励 |
+|---|---|
+| 1 | 20 MB |
+| 2 | 40 MB |
+| 3 | 20 MB |
+| 4~6 | 20 MB |
+| **7** | **100 MB** |
+
+连续签到 7 天一个循环，第 7 天奖励最大。
+
+---
+
+## 之前的排查（已解决）
+
+以下内容记录了为什么一开始判断失败，现在都已修复。
+
+### 错误结论：以为接口失效
+
+2026-12-03 早些时候穷举了 `pan.quark.cn` 的 24 种端点/UA 组合，全部返回空壳，
+当时误判为「接口已关闭」。
+
+**实际原因**：空壳是正常行为，`sign` 接口本来就不返回内容。
+真正的状态必须查 `reward_record`。
+
+### 状态缓存 bug（已修复）
+
+旧版只要「同一天 + 累计值相同」就跳过接口，直接报"已签到"。
+如果第一次没签上，当天所有后续运行都会被跳过，永远误报。
+
+现在只有上次状态是 `success` 或 `already` 才跳过：
+
+```python
+elif (same_day and prev_state in ("success", "already")
+      and prev_mb == to_mb(info["sign_reward"])):
+```
+
+`noop` / `failed` / `unknown` 一律重新请求。
+
+---
+
 ## 实测结论（2026-12-02，真机抓包验证）
 
 所有结论均来自 LDPlayer 模拟器 + Frida 真机抓包，不是猜测。
 
 ### 登录凭证
 
-必须四项齐全，缺一不可：
+**实测只有 `__pus` 是真正必需的。**
 
-| Cookie | 作用 | 必需 |
+逐项剔除测试（2026-12-02）：
+
+| 测试 | 结果 |
+|---|---|
+| 完整 7 项 | ✓ 200 OK |
+| **仅 `__pus`** | **✓ 200 OK** |
+| 去掉 `__pus` | ✗ 401 require login [guest] |
+| 去掉 `ctoken` / `__puus` / `__uid` / `__kp` / `__kps` / `__ktd` | ✓ 仍然 200 OK |
+| 不带 `X-CSRF-TOKEN` 头 | ✓ 仍然 200 OK |
+
+| Cookie | 作用 | 必需性 |
 |---|---|---|
-| `ctoken` | CSRF token，同时用于 `X-CSRF-TOKEN` 请求头 | ✅ |
-| `__pus` | 登录主凭证 | ✅ |
-| `__puus` | 登录令牌（有有效期，会过期） | ✅ |
-| `__uid` | 用户 ID | ✅ |
-| `__kp` / `__kps` / `__ktd` | 辅助凭证 | 建议 |
+| `__pus` | 登录主凭证 | **必需** |
+| `ctoken` | CSRF token | 建议 |
+| `__puus` | 登录令牌 | 建议 |
+| `__uid` | 用户 ID | 建议 |
+| `__kp` / `__kps` / `__ktd` | 辅助凭证 | 可选 |
 
-实测对照：
+虽然只有 `__pus` 必需，但建议全部带上——夸克随时可能收紧策略。
 
 ```
-只有 ctoken          → 401 require login [guest]
-四项齐全             → 200 OK
+只有 __pus        → 200 OK（能用）
+完整 7 项         → 200 OK（推荐）
+完全没有           → 401 require login [guest]
 ```
 
 ### 接口
@@ -112,8 +236,22 @@ python quark_signin.py --output result.json
 
 ```bash
 QUARK_COOKIE      单账号 cookie
-QUARK_ACCOUNTS    多账号，每行一个
+QUARK_ACCOUNTS    多账号，一行一个（也兼容 JSON 数组格式）
 QUARK_UA          自定义 User-Agent（可选）
+```
+
+`QUARK_ACCOUNTS` 支持三种格式，脚本会自动识别：
+
+```
+# 格式 1：裸 cookie，一行一个（推荐）
+ctoken=xxx; __pus=aaa; __uid=111
+ctoken=yyy; __pus=bbb; __uid=222
+
+# 格式 2：JSON 数组（旧版扩展导出）
+[{"cookie": "ctoken=xxx; __pus=aaa", "ua": "..."}]
+
+# 格式 3：JSON 对象
+{"accounts": [{"cookie": "..."}]}
 ```
 
 ### 参数
@@ -256,7 +394,11 @@ Cookie 过期。重新从浏览器获取，重点检查 `__puus`。
 
 **Q: 提示 Cookie 不完整？**
 
-缺 `ctoken` / `__pus` / `__puus` / `__uid` 中的某一项。四项都要。
+缺少 `__pus`。这是唯一必需的字段，其余都可选。
+
+**Q: 提示缺少建议字段怎么办？**
+
+不影响签到，只是提示。想消除提示就把 `ctoken` / `__puus` / `__uid` 一并带上。
 
 **Q: 能用 `drive-m.quark.cn` 吗？**
 
