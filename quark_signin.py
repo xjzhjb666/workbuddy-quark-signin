@@ -62,6 +62,21 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# ★ 全部「今天」判断统一用北京时间（UTC+8），因为：
+#   - GitHub Actions 跑在 UTC，若用本地时区，北京时间 00:00–08:00 会误判为前一天
+#   - 夸克的签到记录按北京时间算"今天"
+_TZ_CN = datetime.timezone(datetime.timedelta(hours=8), "Asia/Shanghai")
+
+
+def now_cn():
+    """当前北京时间"""
+    return datetime.datetime.now(_TZ_CN)
+
+
+def ts_to_cn(ts_ms):
+    """毫秒时间戳 → 北京时间 datetime"""
+    return datetime.datetime.fromtimestamp(ts_ms / 1000.0, _TZ_CN)
+
 # ============================================================
 # 接口常量（全部经真机实测）
 # ============================================================
@@ -428,11 +443,11 @@ def fetch_sign_record(call):
     out["progress"] = int(latest.get("sign_progress") or 0)
     out["last_reward"] = int(latest.get("reward_cap") or 0)
 
-    # 判断今天是否签到：比较本地日期
+    # 判断今天是否签到：统一用北京时间（UTC+8）
     if out["last_time"]:
         try:
-            d = datetime.datetime.fromtimestamp(out["last_time"] / 1000.0)
-            out["today_signed"] = (d.date() == datetime.date.today())
+            d = ts_to_cn(out["last_time"])
+            out["today_signed"] = (d.date() == now_cn().date())
             out["last_date"] = d.strftime("%Y-%m-%d %H:%M:%S")
         except (ValueError, OSError, OverflowError):
             pass
@@ -627,8 +642,8 @@ def print_account(idx, total, user_id, nick, info):
         if info["total_capacity"] else 0))
     if info["created_at"]:
         try:
-            dt = datetime.datetime.fromtimestamp(info["created_at"] / 1000.0)
-            days = (datetime.datetime.now() - dt).days
+            dt = ts_to_cn(info["created_at"])
+            days = (now_cn() - dt).days
             print("  注册    : %s (%d 天)" % (dt.strftime("%Y-%m-%d"), days))
         except (ValueError, OSError):
             pass
@@ -703,7 +718,7 @@ def run_one(idx, total, cookie_str, ua, state_path, state, do_checkin):
         return {"ok": False, "state": "failed", "delta_mb": 0,
                 "error": info["error"], "user": user_id, "nickname": nick}
 
-    today = datetime.date.today().isoformat()
+    today = now_cn().date().isoformat()   # 北京时间今天
     key = "acc%d" % idx
     prev = state.get(key) or {}
     same_day = (prev.get("date") == today)
@@ -918,7 +933,7 @@ def main():
     print("║" + " 夸克网盘自动签到".center(52) + "║")
     print("║" + ("%d 个账号 | %s" % (
         len(accounts),
-        datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))).center(56) + "║")
+        now_cn().strftime("%Y-%m-%d %H:%M:%S"))).center(56) + "║")
     print("╚" + "═" * 60 + "╝")
 
     for i, ck in enumerate(accounts):
@@ -935,7 +950,7 @@ def main():
             print()
             time.sleep(2)
 
-    state["_updated"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    state["_updated"] = now_cn().strftime("%Y-%m-%d %H:%M:%S")
     save_state(args.state, state)
 
     # 汇总
@@ -963,7 +978,7 @@ def main():
     # JSON 输出
     if args.json or args.output:
         payload = {
-            "time": datetime.datetime.now().isoformat(timespec="seconds"),
+            "time": now_cn().isoformat(timespec="seconds"),
             "accounts": results,
             "summary": {
                 "total": len(results),
