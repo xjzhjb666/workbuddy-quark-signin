@@ -978,7 +978,7 @@ def main():
     # JSON 输出
     if args.json or args.output:
         payload = {
-            "time": now_cn().isoformat(timespec="seconds"),
+            "time": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
             "accounts": results,
             "summary": {
                 "total": len(results),
